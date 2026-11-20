@@ -203,6 +203,19 @@ in `status --json`, and your other destinations still get their bundle. Only
 this GitHub check needs `curl`, which every Arch install already has; a
 `dir` destination never asks for it.
 
+GitHub is the only host that can be asked, so an origin on any other host
+(a NAS over SSH, a self-hosted forge) is refused until you have looked at it
+and said so:
+
+    omabackup remote accept
+
+That records origin's exact fetch and push URLs, without any credential in
+them, in `~/.local/state/omabackup/push-trust.json`. If either changes, push
+refuses again until you accept again. Accepting means you chose this remote,
+not that it is private, and `verify` and `status --json` say exactly that. An
+origin that is a local path (a mounted NAS, an external disk) is pushed to
+without a record, the same as a `dir` destination.
+
 ## Design
 
 [`docs/PLAN.md`](docs/PLAN.md) is the living status: where things stand, what's

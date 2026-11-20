@@ -325,16 +325,32 @@ _dest_brackets_ok() {  # _dest_brackets_ok <text> <url|scp>
 # point at another ssh or another config, so the answer would not hold.
 #
 # Never prints its input: a remote URL may carry a token in its userinfo.
-dest_github_slug() {
-    local u="$1" rest auth path="" host helper="" scheme="" tail via_curl=0
+#
+# The split itself lives in _dest_url_split, below, because issue #15 needed a
+# second reader of the same URLs (dest_remote_normal, for the push trust
+# record) and Breno asked that it apply exactly these rules. One split means
+# the gate and the record cannot disagree about which host a URL names.
+
+# _dest_url_split <url>
+# Sets _DU_HELPER (lowercased transport-helper name, or empty), _DU_SCHEME
+# (lowercased, empty for scp-like), _DU_SCP (1 for `[user@]host:path`),
+# _DU_USER (the user name of any userinfo, never its password), _DU_HOST
+# (lowercased, root dot stripped), _DU_PORT and _DU_PATH (raw, no leading slash
+# for a URL).
+#   0  split into a host and a path
+#   1  a local path (_DU_PATH holds it) or a URL with no host
+#   2  cannot be read: every case listed for dest_github_slug above
+_dest_url_split() {
+    local u="$1" rest auth tail via_curl=0
     local LC_ALL=C   # byte-wise: the non-ASCII host check must not depend on the locale
+    _DU_HELPER="" _DU_SCHEME="" _DU_SCP=0 _DU_USER="" _DU_HOST="" _DU_PORT="" _DU_PATH=""
     [[ "$u" =~ ^[Ee][Xx][Tt]:: ]] && return 2
     if [[ "$u" =~ ^([A-Za-z0-9][A-Za-z0-9+.-]*)::(.*)$ ]]; then
-        helper="${BASH_REMATCH[1],,}"
+        _DU_HELPER="${BASH_REMATCH[1],,}"
         u="${BASH_REMATCH[2]}"
     fi
     if [[ "$u" =~ ^([A-Za-z][A-Za-z0-9+.-]*)://(.*)$ ]]; then
-        scheme="${BASH_REMATCH[1],,}"
+        _DU_SCHEME="${BASH_REMATCH[1],,}"
         rest="${BASH_REMATCH[2]}"
         auth="${rest%%/*}"
         [[ "$auth" == *[?#\\]* ]] && return 2
@@ -342,14 +358,14 @@ dest_github_slug() {
         # skips extra slashes after the scheme, so `https:///github.com/o/r`
         # connects to github.com while this function saw no host at all
         # (review omabackup-112). Anything else that names no host is refused.
-        [[ -z "$auth" && ( "$scheme" != file || -n "$helper" ) ]] && return 2
+        [[ -z "$auth" && ( "$_DU_SCHEME" != file || -n "$_DU_HELPER" ) ]] && return 2
         # via_curl is the gate's conservative class: http(s), alone or behind an
         # http(s) helper name. Curl splits out the authority first and decodes user
         # and password only after that, so a `%` in the userinfo is harmless. Every
         # other URL is held to the stricter rules for what git parses itself, which
         # decodes it first (a helper or an unknown scheme parses on its own: a guess).
-        if [[ "$scheme" == http || "$scheme" == https ]] \
-            && [[ -z "$helper" || "$helper" == http || "$helper" == https ]]; then
+        if [[ "$_DU_SCHEME" == http || "$_DU_SCHEME" == https ]] \
+            && [[ -z "$_DU_HELPER" || "$_DU_HELPER" == http || "$_DU_HELPER" == https ]]; then
             via_curl=1
         fi
         if (( ! via_curl )); then
@@ -358,39 +374,309 @@ dest_github_slug() {
             _dest_tail_ok "$tail" || return 2
         fi
         _dest_brackets_ok "$auth" url || return 2
-        [[ "$rest" == */* ]] && path="${rest#*/}"
-    elif [[ -n "$helper" ]]; then
+        [[ "$rest" == */* ]] && _DU_PATH="${rest#*/}"
+    elif [[ -n "$_DU_HELPER" ]]; then
         return 2
     elif [[ "$u" == *:* ]]; then
         # scp-like `[user@]host:path`. Git's own rule: a colon that comes
         # after a slash belongs to a local path, not to a host.
-        auth="${u%%:*}"; path="${u#*:}"
-        [[ "$auth" == */* ]] && return 1
+        auth="${u%%:*}"; _DU_PATH="${u#*:}"
+        [[ "$auth" == */* ]] && { _DU_PATH="$u"; return 1; }
         # Brackets before the colon are a host spelling and go through the
         # IPv6 check; brackets after it are part of the path (`archive[year]`).
         if [[ "$auth" == *[\[\]]* ]]; then
             _dest_brackets_ok "${u%%/*}" scp || return 2
-            path="${u#*]:}"     # the first colon was inside the IPv6 literal
+            _DU_PATH="${u#*]:}"     # the first colon was inside the IPv6 literal
         fi
         # scp-like text is copied, not decoded: only a literal `@[` can start a host.
-        [[ "$path" == *@\[* ]] && return 2
+        [[ "$_DU_PATH" == *@\[* ]] && return 2
+        _DU_SCP=1
     else
+        _DU_PATH="$u"
         return 1
     fi
+    if [[ "$auth" == *@* ]]; then
+        _DU_USER="${auth%@*}"
+        _DU_USER="${_DU_USER%%:*}"
+    fi
     auth="${auth##*@}"
-    host="${auth%%:*}"
-    [[ "$host" == *%* ]] && return 2
+    _DU_HOST="${auth%%:*}"
+    [[ "$auth" == *:* ]] && _DU_PORT="${auth#*:}"
+    [[ "$_DU_HOST" == *%* ]] && return 2
     # curl turns a non-ASCII host name into ASCII (IDNA, UTS #46 mappings
     # included) before it connects, and this function would compare the raw
     # text. Refused rather than normalized a second way (review omabackup-114).
-    [[ "$host" =~ [^\ -~] ]] && return 2
-    host="${host,,}"
-    host="${host%.}"
-    case "$host" in
+    [[ "$_DU_HOST" =~ [^\ -~] ]] && return 2
+    _DU_HOST="${_DU_HOST,,}"
+    _DU_HOST="${_DU_HOST%.}"
+    [[ -n "$_DU_HOST" ]] || return 1
+    return 0
+}
+
+# dest_remote_normal <url>
+# The one written form of a remote, for the push trust record (issue #15):
+# `[helper::]scheme://host[:port]/path`, or `file:///path` for a local
+# repository. It is what `remote accept` stores and what the gate compares, so
+# it must never fold two different repositories into one string, and it must
+# never keep a credential:
+#   - userinfo is dropped, except the user name of an SSH remote. The record is
+#     a file on disk, and a token in it would outlive the remote it came from.
+#     Over HTTPS a user name can itself be a token, so it goes too. Over SSH it
+#     never is, and it decides whose home `~/r` is in: `alice@nas:r` and
+#     `bob@nas:r` are two repositories, so the name stays.
+#   - the path is kept as written, `.git` and all. Only GitHub treats `r` and
+#     `r.git` as one repository; on a NAS they can be two directories.
+#   - an scp-like `host:x/r` is relative to the login's home, so it becomes
+#     `ssh://host/~/x/r`, which is how git reads it, and not `ssh://host/x/r`.
+#   - the helper prefix stays, so trusting an address through one helper does
+#     not trust whatever another helper does with it.
+# Returns 2, printing nothing, for everything _dest_url_split refuses and for
+# what a record cannot name safely: a relative local path (relative to what?),
+# a host that is not a plain DNS name, a non-numeric port, `file://` with a
+# host, an empty path, `.`/`..`/empty segments, or a control character.
+# Never prints its input.
+dest_remote_normal() {
+    local rc p user=""
+    [[ "$1" == *[[:cntrl:]]* ]] && return 2
+    _dest_url_split "$1"; rc=$?
+    case $rc in
+        0)  [[ "$_DU_SCHEME" == file ]] && return 2
+            [[ "$_DU_HOST" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] || return 2
+            [[ -z "$_DU_PORT" || "$_DU_PORT" =~ ^[0-9]{1,5}$ ]] || return 2
+            case "$_DU_SCHEME" in
+                ""|ssh|git+ssh|ssh+git)
+                    [[ -z "$_DU_USER" || "$_DU_USER" =~ ^[A-Za-z0-9._-]+$ ]] || return 2
+                    user="$_DU_USER" ;;
+            esac
+            if (( _DU_SCP )); then
+                case "$_DU_PATH" in
+                    /*) p="$_DU_PATH" ;;
+                    "~"*) p="/$_DU_PATH" ;;
+                    *)  p="/~/$_DU_PATH" ;;
+                esac
+            else
+                p="/$_DU_PATH"
+            fi ;;
+        1)  [[ -z "$_DU_HELPER" ]] || return 2
+            if [[ "$_DU_SCHEME" == file && -z "$_DU_HOST" ]]; then
+                p="/$_DU_PATH"
+            elif [[ -z "$_DU_SCHEME" && "$_DU_PATH" == /* ]]; then
+                p="$_DU_PATH"
+            else
+                return 2
+            fi ;;
+        *)  return 2 ;;
+    esac
+    p="${p%/}"
+    [[ -n "$p" ]] || return 2
+    case "$p/" in */./*|*/../*|*//*) return 2 ;; esac
+    if (( rc == 1 )); then
+        printf 'file://%s' "$p"
+    else
+        printf '%s%s://%s%s%s%s' "${_DU_HELPER:+$_DU_HELPER::}" "${_DU_SCHEME:-ssh}" \
+            "${user:+$user@}" "$_DU_HOST" "${_DU_PORT:+:$_DU_PORT}" "$p"
+    fi
+}
+
+# dest_remote_host <normal>: the host of a dest_remote_normal string, with no
+# scheme, port or path -- the only part of a non-GitHub remote this tool
+# prints. `local` for a `file://` remote.
+dest_remote_host() {
+    local h="${1#*::}"
+    [[ "$h" == file://* ]] && { printf 'local'; return 0; }
+    h="${h#*://}"; h="${h%%/*}"; h="${h##*@}"
+    printf '%s' "${h%%:*}"
+}
+
+# dest_remote_class <url>: github, local, host or unreadable, for a remote as
+# git has it or as dest_remote_normal wrote it. Same exact-host rule as
+# dest_github_slug: a lookalike such as github.com.attacker.net is a host.
+dest_remote_class() {
+    local rc
+    _dest_url_split "$1"; rc=$?
+    case $rc in
+        0)  case "$_DU_HOST" in
+                github.com|ssh.github.com) printf 'github' ;;
+                *) printf 'host' ;;
+            esac ;;
+        1)  if [[ -z "$_DU_HELPER" && ( -z "$_DU_SCHEME" || ( "$_DU_SCHEME" == file && -z "$_DU_HOST" ) ) ]]; then
+                printf 'local'
+            else
+                printf 'unreadable'
+            fi ;;
+        *)  printf 'unreadable' ;;
+    esac
+}
+
+# ── the push trust record (issue #15) ────────────────────────────────────────
+# One file, written only by `omabackup remote accept`, 0600 like the accepted
+# age recipients, in the state dir with the other decisions this machine has
+# recorded. Each entry carries a `kind` so the GitHub remote pinning still to
+# come (T89 Phase 1, item 2, first half) can live in the same file. Read fail
+# closed: a file that is not ours, is open to others, is not JSON, or carries a
+# field or kind this version does not know trusts nothing, and push says so.
+dest_trust_file() { printf '%s/push-trust.json' "$OMABACKUP_STATE"; }
+
+# _dest_trust_entries: prints the record's entries as a JSON array ([] when
+# there is no record), or returns 1 when the record cannot be read.
+_dest_trust_entries() {
+    local f m
+    f="$(dest_trust_file)"
+    [[ -e "$f" || -L "$f" ]] || { printf '[]'; return 0; }
+    [[ -f "$f" && ! -L "$f" && -O "$f" ]] || return 1
+    m="$(stat -c %a -- "$f" 2>/dev/null)" || return 1
+    [[ "$m" =~ ^[0-7]+$ ]] && (( (8#$m & 8#077) == 0 )) || return 1
+    jq -ce '
+        if type == "object" and (keys - ["schemaVersion", "entries"]) == []
+           and .schemaVersion == 1 and (.entries | type) == "array"
+           and all(.entries[]; type == "object"
+                   and (keys - ["kind", "fetch", "push", "accepted"]) == []
+                   and .kind == "unsupported-host"
+                   and (.fetch | type) == "string"
+                   and (.push | type) == "array" and all(.push[]; type == "string")
+                   and (.accepted | type) == "number")
+        then .entries else error end' -- "$f" 2>/dev/null || return 1
+}
+
+# dest_origin_set: the normalized fetch URL of origin on the first line, then
+# its push URLs, sorted and de-duplicated. 1 when there is no origin, 2 when
+# any URL cannot be normalized (dest_remote_normal).
+dest_origin_set() {
+    local fetch pushes url n out=""
+    [[ -n "${OMABACKUP_REPO:-}" && -d "$OMABACKUP_REPO/.git" ]] || return 1
+    fetch="$(git -C "$OMABACKUP_REPO" remote get-url origin 2>/dev/null)" || return 1
+    pushes="$(git -C "$OMABACKUP_REPO" remote get-url --push --all origin 2>/dev/null)" || return 1
+    n="$(dest_remote_normal "$fetch")" || return 2
+    while IFS= read -r url; do
+        [[ -n "$url" ]] || continue
+        out+="$(dest_remote_normal "$url")"$'\n' || return 2
+    done <<<"$pushes"
+    printf '%s\n' "$n"
+    printf '%s' "$out" | LC_ALL=C sort -u
+}
+
+# dest_trust_json: what push, status and verify all read.
+#   {"state": S, "hosts": [non-GitHub hosts of origin], "accepted": epoch|null}
+# S is one of:
+#   none               no origin (or no repository) to decide about
+#   not-needed         every URL of origin is GitHub or a local path
+#   trusted            a recorded entry names exactly this fetch URL and pushurl set
+#   untrusted          a non-GitHub host, and no entry matches
+#   unreadable-remote  a non-GitHub host beside a URL that cannot be normalized
+#   unreadable         the record itself cannot be read
+# Only hosts are ever printed: a path can carry more than anyone meant to show.
+dest_trust_json() {
+    local fetch pushes url set rc entries acc n need=0
+    local -a urls=() hosts=()
+    if [[ -z "${OMABACKUP_REPO:-}" || ! -d "$OMABACKUP_REPO/.git" ]] \
+        || ! fetch="$(git -C "$OMABACKUP_REPO" remote get-url origin 2>/dev/null)"; then
+        printf '{"state":"none","hosts":[],"accepted":null}'
+        return 0
+    fi
+    pushes="$(git -C "$OMABACKUP_REPO" remote get-url --push --all origin 2>/dev/null)"
+    urls=("$fetch")
+    while IFS= read -r url; do [[ -n "$url" ]] && urls+=("$url"); done <<<"$pushes"
+    # A URL that cannot be read is gated too: "cannot tell" never reads as
+    # "nothing to check" (review: `foo::https:///x` and `foo::file:///x` went
+    # out unasked when only `host` counted).
+    for url in "${urls[@]}"; do
+        case "$(dest_remote_class "$url")" in
+            host) need=1
+                  n="$(dest_remote_normal "$url")" && hosts+=("$(dest_remote_host "$n")") ;;
+            unreadable) need=1 ;;
+        esac
+    done
+    _dest_trust_out() {
+        jq -nc --arg s "$1" --argjson a "${2:-null}" '{state: $s, hosts: ($ARGS.positional | unique), accepted: $a}' \
+            --args "${hosts[@]}"
+    }
+    (( need )) || { _dest_trust_out not-needed; return 0; }
+    set="$(dest_origin_set)"; rc=$?
+    (( rc == 0 )) || { _dest_trust_out unreadable-remote; return 0; }
+    entries="$(_dest_trust_entries)" || { _dest_trust_out unreadable; return 0; }
+    acc="$(jq -r --arg set "$set" '
+        ($set | split("\n") | map(select(length > 0))) as $l
+        | [.[] | select(.fetch == $l[0] and .push == $l[1:])] | first | .accepted // empty' <<<"$entries" 2>/dev/null)"
+    if [[ "$acc" =~ ^[0-9]+$ ]]; then _dest_trust_out trusted "$acc"; else _dest_trust_out untrusted; fi
+}
+
+# verify's view of the record: a pass that names the host and says what the
+# record is (a choice, not proof of privacy), or a warning that push is going
+# to refuse origin. Never a failure: verify's result decides whether `sync
+# --commit` commits, and a decision about where to PUSH must never stop the
+# commit itself -- the same reason destinations stay out of verify (see
+# "verify --json stays clear of destinations"). Group `remote`, about origin
+# only. Says nothing when origin is GitHub, a local path, or absent.
+probe_remote_trust() {
+    local trust state hosts
+    trust="$(dest_trust_json 2>/dev/null)" || return 0
+    state="$(jq -r '.state' <<<"$trust" 2>/dev/null)"
+    hosts="$(jq -r '.hosts | join(", ")' <<<"$trust" 2>/dev/null)"
+    case "$state" in
+        trusted) finding pass remote accepted "origin at $hosts is trusted by you, not proven private" "" ;;
+        untrusted) finding warn remote not-accepted \
+            "origin at $hosts is not GitHub and not accepted; push will refuse it -- run: omabackup remote accept" "" ;;
+        unreadable-remote) finding warn remote unreadable "a URL of origin cannot be read as one plain address; push will refuse it" "" ;;
+        unreadable) finding warn remote record-unreadable \
+            "the push trust record at $(_tilde "$(dest_trust_file)") could not be read; push will refuse origin" "" ;;
+    esac
+}
+
+# omabackup remote accept: record origin as it is now, after the user has
+# looked at it. Takes no argument on purpose, like `secrets accept`: it can
+# only ever record the remote push is about to use, never one typed by hand.
+cmd_remote() {
+    case "${1:-}" in
+        accept) shift; reject_flags "remote accept" "$@"; _remote_accept ;;
+        *) die "usage: omabackup remote accept" ;;
+    esac
+}
+
+_remote_accept() {
+    require_tools jq git
+    local repo="${OMABACKUP_REPO:-}" trust state set entries rec
+    [[ -n "$repo" && -d "$repo/.git" ]] || die "OMABACKUP_REPO must point at a git repo (got: ${repo:-unset})"
+    trust="$(dest_trust_json)"
+    state="$(jq -r '.state' <<<"$trust" 2>/dev/null)"
+    case "$state" in
+        trusted|untrusted) ;;
+        not-needed)
+            printf 'Nothing to accept: origin is GitHub or a local path, and push already checks those without a record.\n'
+            return 0 ;;
+        none) die "origin is not set in $(_tilde "$repo") -- nothing to accept" ;;
+        unreadable-remote) die "a URL of origin cannot be read as one plain address, so it cannot be accepted" ;;
+        *) die "the push trust record at $(_tilde "$(dest_trust_file)") could not be read -- fix or remove it, then run this again" ;;
+    esac
+    set="$(dest_origin_set)" || die "the URLs of origin changed while they were being read -- run this again"
+    entries="$(_dest_trust_entries)" || die "the push trust record could not be read"
+    rec="$(jq -c --arg set "$set" --argjson t "$EPOCHSECONDS" '
+        ($set | split("\n") | map(select(length > 0))) as $l
+        | {schemaVersion: 1,
+           entries: ([.[] | select(.kind != "unsupported-host")]
+                     + [{kind: "unsupported-host", fetch: $l[0], push: $l[1:], accepted: $t}])}' <<<"$entries")" \
+        || die "could not build the push trust record"
+    _secrets_write_private "$(dest_trust_file)" "$rec" || die "could not write the push trust record"
+    # The hosts come from the same read that was recorded, not from the state
+    # check above: origin can change in between, and what this prints must be
+    # what push will now accept.
+    local n hosts=""
+    while IFS= read -r n; do
+        [[ -n "$n" && "$(dest_remote_class "$n")" == host ]] || continue
+        n="$(dest_remote_host "$n")"
+        [[ ", $hosts, " == *", $n, "* ]] || hosts+="${hosts:+, }$n"
+    done <<<"$set"
+    printf 'Accepted origin at %s; it is trusted by you, not proven private.\n' "$hosts"
+}
+
+dest_github_slug() {
+    local path rc
+    _dest_url_split "$1"; rc=$?
+    (( rc == 0 )) || return "$rc"
+    case "$_DU_HOST" in
         github.com|ssh.github.com) ;;
         *) return 1 ;;
     esac
-    path="${path%/}"
+    path="${_DU_PATH%/}"
     path="${path%.git}"
     [[ "$path" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || return 2
     case "/$path/" in */./*|*/../*) return 2 ;; esac
@@ -849,9 +1135,21 @@ _push_dir() {  # _push_dir <id> <bundle> <publish-name>
 # is kept nowhere: a verdict persisted from an earlier run never authorizes a
 # later one.
 #
-# Scope, deliberately: a push URL that is not GitHub is left alone here. This
-# gate can only ask GitHub about GitHub, and blocking every other host by
-# default needs an explicit trust record to go with it -- a separate change.
+# A host that is not GitHub cannot be asked anything, so until issue #15 this
+# gate let it through unasked: `https://nas.example/dotfiles.git` received every
+# commit with no check at all, and so did a lookalike such as
+# github.com.attacker.net. Now such a host is refused until the user has looked
+# at it and run `omabackup remote accept`, which records the exact normalized
+# fetch URL and the complete pushurl set (dest_trust_json, below). Any change to
+# either -- one pushurl added, the fetch URL moved, another repository on the
+# same NAS -- no longer matches, and push refuses again. The record says the
+# user chose this remote; it never says the remote is private, and nothing that
+# prints it claims so. GitHub URLs in the same set are still asked about on
+# every push, accepted or not.
+#
+# A local path (`/mnt/nas/dotfiles.git`, `file://...`) is not gated. It names no
+# host, and it is the same trust as a `dir` destination, which this tool writes
+# to with no record. Known ceiling: an sshfs or NFS mount is a local path too.
 #
 # curl is looked for HERE, at the moment there is a question to ask, and not in
 # cmd_push's require_tools line. The first version put it there, and review of
@@ -866,9 +1164,24 @@ _push_dir() {  # _push_dir <id> <bundle> <publish-name>
 # The detail names the repository. The slug is safe to print where the URL is
 # not: dest_github_slug only ever returns [A-Za-z0-9._-]+/[A-Za-z0-9._-]+.
 _push_github_gate() {
-    local urls url slug code rc seen=" "
+    local urls url slug code rc seen=" " trust state
     urls="$(git -C "$OMABACKUP_REPO" remote get-url --push --all origin 2>/dev/null)" \
         || { printf 'push skipped: could not read the push URLs of origin'; return 1; }
+    trust="$(dest_trust_json)"
+    state="$(jq -r '.state' <<<"$trust" 2>/dev/null)"
+    case "$state" in
+        none|not-needed|trusted) ;;
+        untrusted)
+            printf 'refusing to push: origin points at %s, which is not GitHub and not trusted -- review it, then run: omabackup remote accept' \
+                "$(jq -r '.hosts | join(", ")' <<<"$trust" 2>/dev/null)"
+            return 1 ;;
+        unreadable-remote)
+            printf 'push skipped: a URL of origin cannot be read as one plain address, so it cannot be trusted'
+            return 1 ;;
+        *)  printf 'refusing to push: the push trust record at %s could not be read -- review it, then run: omabackup remote accept' \
+                "$(_tilde "$(dest_trust_file)")"
+            return 1 ;;
+    esac
     while IFS= read -r url; do
         [[ -n "$url" ]] || continue
         slug="$(dest_github_slug "$url")"; rc=$?

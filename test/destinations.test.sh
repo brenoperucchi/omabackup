@@ -582,6 +582,88 @@ for PG8_URL in 'https://github.com/o/r/..' 'https://github.com//o/r' 'https://gi
         && ok || fail "probed=$([[ -e "$PG8/curl.calls" ]] && echo yes || echo no) out: $PG8_OUT"
 done
 
+# ── one reading of a remote URL, shared by the GitHub gate and the trust record ─
+# Issue #15: a remote that is not GitHub is pushed to only once `remote accept`
+# has recorded it, and the record has to name the remote the way the gate reads
+# it. Two parsers would be two places to disagree about what a URL means, so
+# dest_remote_normal is built on the same split as dest_github_slug and refuses
+# the same things. The normal form drops userinfo, because the record is a file
+# on disk and a token in it would outlive the remote it came from.
+_norm() { bash -c 'source lib/destinations.sh; dest_remote_normal "$1"' _ "$1"; }
+_norm_class() { bash -c 'source lib/destinations.sh; dest_remote_class "$(dest_remote_normal "$1")"' _ "$1"; }
+_class() { bash -c 'source lib/destinations.sh; dest_remote_class "$1"' _ "$1"; }
+
+for RN_URL in 'ssh://u@NAS.lan/x/r.git' 'u@nas.lan:/x/r.git' 'ssh://u:pw@nas.lan./x/r.git/'; do
+    it "every spelling of one NAS remote normalizes to one string: $RN_URL"
+    assert_eq "$(_norm "$RN_URL")" "ssh://u@nas.lan/x/r.git"
+done
+
+# Over SSH the user name decides whose home `~/r` is in, and it is never a
+# credential, so it stays (review). Over HTTPS a user name can be a token, so
+# it goes, with the password, every time.
+it "two users' home-relative repositories on one host never normalize to one string"
+assert_eq "$(_norm 'alice@nas.lan:r.git')" "ssh://alice@nas.lan/~/r.git"
+assert_eq "$(_norm 'bob@nas.lan:r.git')" "ssh://bob@nas.lan/~/r.git"
+
+it "an HTTPS user name is dropped, because it can itself be a token"
+assert_eq "$(_norm 'https://ghp_tok@nas.lan/r.git')" "https://nas.lan/r.git"
+
+# Only GitHub treats `r` and `r.git` as one repository. On a NAS they can be two
+# directories, and an scp-like `host:x/r` is relative to the login's home while
+# `ssh://host/x/r` is absolute -- git itself reads them that way. A record that
+# folded either pair together would trust a repository nobody looked at.
+it "a path on another host keeps its .git, because r and r.git can be two repositories"
+assert_eq "$(_norm 'ssh://nas.lan/x/r')" "ssh://nas.lan/x/r"
+
+it "an scp-like relative path is home-relative, not the same as the absolute one"
+assert_eq "$(_norm 'nas.lan:x/r.git')" "ssh://nas.lan/~/x/r.git"
+
+it "a port is part of the address and survives normalization"
+assert_eq "$(_norm 'ssh://git@nas.lan:2222/x/r.git')" "ssh://git@nas.lan:2222/x/r.git"
+
+it "userinfo never survives normalization"
+RN_TOK="$(_norm 'https://u:tok3n@nas.lan/r.git')"
+assert_eq "$RN_TOK" "https://nas.lan/r.git"
+assert_not_contains "$RN_TOK" "tok3n"
+
+it "a transport helper stays in the normal form, so trusting one address never trusts another helper at it"
+assert_eq "$(_norm 'foo::https://nas.lan/r.git')" "foo::https://nas.lan/r.git"
+
+for RN_BAD in 'ext::ssh nas.lan %S r' 'https://nas%2elan/r' 'foo::bar' 'relative/path.git' 'https:///r' \
+              'ssh://nas.lan/x/../r.git' 'ssh://nas.lan//r.git' 'file://nas.lan/srv/b.git' \
+              'https://evil.com?@github.com/o/r' 'https://evil.com#@github.com/o/r' \
+              'foo::file:///srv/b.git' 'foo::https:///r'; do
+    it "a URL the GitHub gate cannot read cannot be normalized either: $RN_BAD"
+    RN_OUT="$(_norm "$RN_BAD")"; RN_RC=$?
+    [[ $RN_RC -eq 2 && -z "$RN_OUT" ]] && ok || fail "rc=$RN_RC out=$RN_OUT"
+done
+
+for RN_LOCAL in '/srv/b.git' 'file:///srv/b.git' '/srv/b.git/'; do
+    it "a local bare repository normalizes to a file URL and is classed local: $RN_LOCAL"
+    assert_eq "$(_norm "$RN_LOCAL")" "file:///srv/b.git"
+    assert_eq "$(_norm_class "$RN_LOCAL")" "local"
+done
+
+# The gate classes the URL as git has it; status classes the normal form. Both
+# are pinned, so a bug on either path shows (review).
+it "a GitHub remote is classed github, whatever its spelling, as git has it and normalized"
+assert_eq "$(_class 'git@GitHub.com:o/r.git')" "github"
+assert_eq "$(_class 'https::https://github.com/o/r')" "github"
+assert_eq "$(_norm_class 'git@GitHub.com:o/r.git')" "github"
+
+it "any other host is classed host, lookalikes included, as git has it and normalized"
+assert_eq "$(_class 'ssh://nas.lan/x/r')" "host"
+assert_eq "$(_class 'https://github.com.attacker.net/o/r')" "host"
+assert_eq "$(_norm_class 'https://github.com.attacker.net/o/r')" "host"
+
+it "a URL that cannot be read is classed unreadable, never local or github"
+assert_eq "$(_class 'https://evil.com?@github.com/o/r')" "unreadable"
+assert_eq "$(_class 'foo::file:///srv/b.git')" "unreadable"
+assert_eq "$(_class 'foo::https:///r')" "unreadable"
+
+it "the host of a normalized remote is printed without scheme, port or path"
+assert_eq "$(bash -c 'source lib/destinations.sh; dest_remote_host "ssh://nas.lan:2222/x/r"')" "nas.lan"
+
 # git push origin HEAD sends to EVERY push URL, so every one of them is asked about
 PG9="$(mktemp -d)"; _gate_fixture "$PG9" 'https://github.com/user/dotfiles.git' 404
 git -C "$PG9/repo" remote set-url --add --push origin 'https://github.com/user/dotfiles.git'
@@ -619,6 +701,146 @@ it "a refused github remote does not stop a healthy dir destination from receivi
 
 it "and push still reports overall failure rather than a cheerful zero"
 [[ $PG12_RC -ne 0 ]] && ok || fail "push exited 0 with the github destination refused"
+
+# ── a host that is not GitHub is pushed to only once it is accepted ──────────
+# Issue #15. The gate above can only ask GitHub about GitHub, so every other
+# host used to be pushed to unasked. Now it is refused until `omabackup remote
+# accept` records the exact fetch URL and pushurl set, and any change to either
+# needs a new accept. PG11 above stays as it is: a local path is not a host and
+# is still pushed to with no record, the same trust as a `dir` destination.
+_gate_accept() { _dest_env "$1" "$1/repo" remote accept; }
+_pushed() { [[ -e "$1/git.pushes" ]] && printf yes || printf no; }
+
+TR1="$(mktemp -d)"; _gate_fixture "$TR1" 'ssh://nas.lan/backup.git' 404
+TR1_OUT="$(_gate_push "$TR1" github)"; TR1_RC=$?
+
+it "an origin on a host that is not GitHub is refused until it is accepted -- git push never runs and curl is never asked"
+[[ $TR1_RC -ne 0 && ! -e "$TR1/git.pushes" && ! -e "$TR1/curl.calls" ]] && ok \
+    || fail "rc=$TR1_RC pushed=$(_pushed "$TR1") probed=$([[ -e "$TR1/curl.calls" ]] && echo yes || echo no)"
+
+it "and the refusal names the host and the command that accepts it"
+assert_contains "$TR1_OUT" "origin points at nas.lan, which is not GitHub and not trusted"
+assert_contains "$TR1_OUT" "omabackup remote accept"
+
+TR1_ACC="$(_gate_accept "$TR1")"; TR1_ACC_RC=$?
+TR1_OUT2="$(_gate_push "$TR1" github)"; TR1_RC2=$?
+
+it "once accepted, the same origin is pushed to and curl is still never asked"
+[[ $TR1_ACC_RC -eq 0 && $TR1_RC2 -eq 0 && -e "$TR1/git.pushes" && ! -e "$TR1/curl.calls" ]] && ok \
+    || fail "accept rc=$TR1_ACC_RC ($TR1_ACC) push rc=$TR1_RC2 pushed=$(_pushed "$TR1") out: $TR1_OUT2"
+
+it "accepting says what it is and is not: trusted by you, not proven private"
+assert_contains "$TR1_ACC" "nas.lan; it is trusted by you, not proven private"
+
+TR3="$(mktemp -d)"; _gate_fixture "$TR3" 'https://u:tok3n@nas.lan/r.git' 404
+TR3_ACC="$(_gate_accept "$TR3")"
+TR3_FILE="$TR3/.state/push-trust.json"
+
+it "the trust record is 0600 and holds no userinfo"
+assert_eq "$(stat -c %a "$TR3_FILE" 2>/dev/null)" "600"
+assert_not_contains "$(cat "$TR3_FILE" 2>/dev/null)" "tok3n"
+assert_not_contains "$TR3_ACC" "tok3n"
+assert_eq "$(jq -r '.entries[0].kind' "$TR3_FILE" 2>/dev/null)" "unsupported-host"
+assert_eq "$(jq -r '.entries[0].fetch' "$TR3_FILE" 2>/dev/null)" "https://nas.lan/r.git"
+
+TR4="$(mktemp -d)"; _gate_fixture "$TR4" 'ssh://nas.lan/backup.git' 404
+_gate_accept "$TR4" >/dev/null
+git -C "$TR4/repo" remote set-url --add --push origin 'ssh://nas.lan/backup.git'
+git -C "$TR4/repo" remote set-url --add --push origin 'ssh://other.lan/copy.git'
+TR4_OUT="$(_gate_push "$TR4" github)"
+
+it "a pushurl added after accepting is refused until accepted again"
+[[ ! -e "$TR4/git.pushes" && "$TR4_OUT" == *"not trusted"* ]] && ok || fail "pushed=$(_pushed "$TR4") out: $TR4_OUT"
+_gate_accept "$TR4" >/dev/null
+_gate_push "$TR4" github >/dev/null
+
+it "and after a second accept it is pushed to"
+[[ -e "$TR4/git.pushes" ]] && ok || fail "not pushed after re-accepting"
+
+TR5="$(mktemp -d)"; _gate_fixture "$TR5" 'ssh://nas.lan/backup.git' 404
+git -C "$TR5/repo" remote set-url --add --push origin 'ssh://nas.lan/backup.git'
+_gate_accept "$TR5" >/dev/null
+git -C "$TR5/repo" remote set-url origin 'ssh://nas.lan/elsewhere.git'
+TR5_OUT="$(_gate_push "$TR5" github)"
+
+it "a new fetch URL after accepting is refused until accepted again, even with the pushurls unchanged"
+[[ ! -e "$TR5/git.pushes" && "$TR5_OUT" == *"not trusted"* ]] && ok || fail "pushed=$(_pushed "$TR5") out: $TR5_OUT"
+
+TR6="$(mktemp -d)"; _gate_fixture "$TR6" 'ssh://nas.lan/a.git' 404
+_gate_accept "$TR6" >/dev/null
+git -C "$TR6/repo" remote set-url origin 'ssh://nas.lan/b.git'
+TR6_OUT="$(_gate_push "$TR6" github)"
+
+it "accepting one repository on a host does not trust another on the same host"
+[[ ! -e "$TR6/git.pushes" && "$TR6_OUT" == *"not trusted"* ]] && ok || fail "pushed=$(_pushed "$TR6") out: $TR6_OUT"
+
+TR7="$(mktemp -d)"; _gate_fixture "$TR7" 'ssh://nas.lan/backup.git' 404
+git -C "$TR7/repo" remote set-url --add --push origin 'ssh://nas.lan/backup.git'
+git -C "$TR7/repo" remote set-url --add --push origin 'https://github.com/leaky/mirror.git'
+TR7_ACC_RC=0; _gate_accept "$TR7" >/dev/null || TR7_ACC_RC=$?
+TR7_OUT="$(_gate_push "$TR7" github)"
+
+it "an accepted NAS beside a public GitHub push URL is still refused as public"
+[[ $TR7_ACC_RC -eq 0 && ! -e "$TR7/git.pushes" && "$TR7_OUT" == *"publicly readable"* ]] && ok \
+    || fail "accept rc=$TR7_ACC_RC pushed=$(_pushed "$TR7") out: $TR7_OUT"
+
+for TR8_BAD in 'ext::ssh nas.lan %S r' 'https://nas%2elan/r.git'; do
+    TR8="$(mktemp -d)"; _gate_fixture "$TR8" 'ssh://nas.lan/backup.git' 404
+    git -C "$TR8/repo" remote set-url --add --push origin "$TR8_BAD"
+    TR8_ACC="$(_gate_accept "$TR8")"; TR8_ACC_RC=$?
+    TR8_OUT="$(_gate_push "$TR8" github)"
+
+    it "remote accept refuses a URL it cannot read, writes nothing, and push stays refused: $TR8_BAD"
+    [[ $TR8_ACC_RC -ne 0 && ! -e "$TR8/.state/push-trust.json" && ! -e "$TR8/git.pushes" ]] && ok \
+        || fail "accept rc=$TR8_ACC_RC ($TR8_ACC) record=$([[ -e "$TR8/.state/push-trust.json" ]] && echo yes || echo no) pushed=$(_pushed "$TR8") out: $TR8_OUT"
+done
+
+# A record this version cannot read whole trusts nothing. Hand-edited, written
+# by a later version, or open to other users: refused, with a reason, never a
+# crash and never a pass.
+for TR9_CASE in notjson extrafield unknownkind groupwritable; do
+    TR9="$(mktemp -d)"; _gate_fixture "$TR9" 'ssh://nas.lan/backup.git' 404
+    _gate_accept "$TR9" >/dev/null
+    TR9_FILE="$TR9/.state/push-trust.json"
+    case "$TR9_CASE" in
+        notjson)       printf 'not json\n' >"$TR9_FILE" ;;
+        extrafield)    jq -c '.entries[0].note = "x"' "$TR9_FILE" >"$TR9_FILE.n" && cat "$TR9_FILE.n" >"$TR9_FILE" ;;
+        unknownkind)   jq -c '.entries[0].kind = "github-pin"' "$TR9_FILE" >"$TR9_FILE.n" && cat "$TR9_FILE.n" >"$TR9_FILE" ;;
+        groupwritable) chmod 664 "$TR9_FILE" ;;
+    esac
+    TR9_OUT="$(_gate_push "$TR9" github)"
+
+    it "a trust record that cannot be read whole trusts nothing, and says so: $TR9_CASE"
+    [[ ! -e "$TR9/git.pushes" && "$TR9_OUT" == *"push trust record"*"could not be read"* ]] && ok \
+        || fail "pushed=$(_pushed "$TR9") out: $TR9_OUT"
+done
+
+TR10="$(mktemp -d)"; _gate_fixture "$TR10" 'https://github.com/user/dotfiles.git' 404
+TR10_OUT="$(_gate_accept "$TR10")"; TR10_RC=$?
+TR10L="$(mktemp -d)"; _gate_fixture "$TR10L" "$TR10L/remote.git" 404
+TR10L_OUT="$(_gate_accept "$TR10L")"
+
+TR12="$(mktemp -d)"; _gate_fixture "$TR12" 'https://github.com/user/dotfiles.git' 404
+git -C "$TR12/repo" remote set-url --add --push origin 'https://github.com/user/dotfiles.git'
+git -C "$TR12/repo" remote set-url --add --push origin 'foo::https:///x'
+TR12_OUT="$(_gate_push "$TR12" github)"
+
+it "a push URL that cannot be read is refused even beside a private GitHub one -- cannot tell is never nothing to check"
+[[ ! -e "$TR12/git.pushes" && "$TR12_OUT" == *skipped* ]] && ok || fail "pushed=$(_pushed "$TR12") out: $TR12_OUT"
+
+it "remote accept when nothing needs a record writes none and says so -- GitHub, and a local path"
+[[ $TR10_RC -eq 0 && "$TR10_OUT" == *"Nothing to accept"* && ! -e "$TR10/.state/push-trust.json" \
+   && "$TR10L_OUT" == *"Nothing to accept"* && ! -e "$TR10L/.state/push-trust.json" ]] && ok \
+    || fail "github: rc=$TR10_RC $TR10_OUT / local: $TR10L_OUT"
+
+it "remote with no subcommand, or another one, prints its usage and fails"
+TR11_A="$(_dest_env "$TR10" "$TR10/repo" remote)"; TR11_A_RC=$?
+TR11_B="$(_dest_env "$TR10" "$TR10/repo" remote trust)"; TR11_B_RC=$?
+[[ $TR11_A_RC -ne 0 && $TR11_B_RC -ne 0 && "$TR11_A" == *"usage: omabackup remote accept"* \
+   && "$TR11_B" == *"usage: omabackup remote accept"* ]] && ok || fail "got: $TR11_A / $TR11_B"
+
+it "remote accept takes no flags"
+assert_contains "$(_dest_env "$TR1" "$TR1/repo" remote accept --force)" "unknown flag for remote accept"
 
 # A remote URL may contain a credential, and a failed Git transport commonly
 # repeats that URL in stderr. `_push_github` captures stderr as its destination
@@ -1041,6 +1263,36 @@ assert_contains "$(printf '%s' "$DSTATUS" | jq -r '.destinations[]?.id' 2>/dev/n
 
 it "with the state the panel needs to draw it"
 assert_eq "$(printf '%s' "$DSTATUS" | jq -r '[.destinations[] | select(has("lastSuccess") and has("enabled"))] | length > 0' 2>/dev/null)" "true"
+
+# Issue #15 asked for the record to show in status and verify. Only the host is
+# shown: the path of a remote can carry more than anyone meant to publish.
+TRS1="$(mktemp -d)"; _gate_fixture "$TRS1" 'ssh://u:tok3n@nas.lan/secret-path/backup.git' 404
+TRS1_BEFORE="$(_dest_env "$TRS1" "$TRS1/repo" status --json | jq -c '.config.github.trust' 2>/dev/null)"
+_gate_accept "$TRS1" >/dev/null
+TRS1_AFTER="$(_dest_env "$TRS1" "$TRS1/repo" status --json | jq -c '.config.github.trust' 2>/dev/null)"
+
+it "status --json says untrusted, by host, before the origin is accepted"
+assert_eq "$(jq -r '.state' <<<"$TRS1_BEFORE")" "untrusted"
+assert_eq "$(jq -r '.hosts | join(",")' <<<"$TRS1_BEFORE")" "nas.lan"
+
+it "status --json reports an accepted origin by host and accept time, never by URL"
+assert_eq "$(jq -r '.state' <<<"$TRS1_AFTER")" "trusted"
+assert_eq "$(jq -r '.accepted | type' <<<"$TRS1_AFTER")" "number"
+assert_not_contains "$TRS1_AFTER" "secret-path"
+assert_not_contains "$TRS1_AFTER" "tok3n"
+
+TRS1_VERIFY="$(_dest_env "$TRS1" "$TRS1/repo" verify)"
+
+it "verify shows an accepted origin as trusted by you, not proven private"
+assert_contains "$TRS1_VERIFY" "origin at nas.lan is trusted by you, not proven private"
+assert_not_contains "$TRS1_VERIFY" "secret-path"
+
+TRS2="$(mktemp -d)"; _gate_fixture "$TRS2" 'ssh://nas.lan/backup.git' 404
+TRS2_JSON="$(_dest_env "$TRS2" "$TRS2/repo" verify --json)"
+
+it "verify warns, and never fails, when origin is not GitHub and not accepted"
+assert_eq "$(jq -r '[.findings[] | select(.group == "remote")] | map(.level) | join(",")' <<<"$TRS2_JSON" 2>/dev/null)" "warn"
+assert_eq "$(jq -r '[.findings[] | select(.group == "remote" and .level == "fail")] | length' <<<"$TRS2_JSON" 2>/dev/null)" "0"
 
 it "verify --json stays clear of destinations -- a dead NAS cannot fail coverage"
 assert_eq "$(_dest_env "$DH5" "$DR5" verify --json | jq -r '.findings[]? | select(.group=="push" or .group=="destinations") | .group' 2>/dev/null)" ""

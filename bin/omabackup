@@ -627,6 +627,7 @@ cmd_verify() {
     probe_link_integrity
     probe_scheduled
     probe_stale
+    probe_remote_trust
     report
 }
 
@@ -3456,6 +3457,7 @@ cmd_status() {
               --arg statedir "$OMABACKUP_STATE" \
               --arg githubUrl "$github_url" \
               --argjson githubActive "$( [[ -n "$github_url" ]] && echo true || echo false )" \
+              --argjson githubTrust "$(dest_trust_json 2>/dev/null || echo null)" \
               --argjson lastrestore "$(restore_last_json || echo null)" \
               '{schemaVersion:1, tool:{version:$toolversion},
                 omarchy:{version:$v,channel:$c,migrationWatermark:$m},
@@ -3466,7 +3468,7 @@ cmd_status() {
                 config:{repo:$repo, destinationsFile:$destfile,
                         denyList:$denyfile, state:$statedir,
                         github:{remote:"origin", configured:$githubActive,
-                                active:$githubActive,
+                                active:$githubActive, trust:$githubTrust,
                                 url:(if $githubUrl == "" then null else $githubUrl end)}},
                 stale:$stale, lastSync:$lastsync, lastSyncAgeSec:$age,
                 lastRestore:$lastrestore, recentLog:$recentLog, recentLogError:$recentLogError}'
@@ -3801,7 +3803,7 @@ CMD="${1:-}"; shift || true
 # nothing the way a single post-parse assignment did.
 _log_policy_for_cmd() {
     case "$1" in
-        sync|push|collect|install|enable|disable|bundle|reload) printf always ;;
+        sync|push|collect|install|enable|disable|bundle|reload|remote) printf always ;;
         verify|status|restore|config) printf failure ;;
         version|artifacts|help|log-event|kill-group|log-tail|__lock-prune|__lock-failure|__lock-destination|"") printf never ;;
         # Anything else reaches the final `die "unknown command"` below --
@@ -3993,6 +3995,7 @@ case "$CMD" in
     log-event) cmd_log_event "${ARGS[@]}" ;;
     kill-group) cmd_kill_group "${ARGS[@]}" ;;
     secrets)   cmd_secrets "${ARGS[@]}" ;;
+    remote)    cmd_remote "${ARGS[@]}" ;;
     ""|help)
         cat <<'USAGE'
 omabackup <command> [--json] [--groups a,b]
@@ -4014,6 +4017,7 @@ omabackup <command> [--json] [--groups a,b]
   config    show or safely edit machine-owned settings; no args opens its TUI
   log-tail  print the last N log lines (default 20)
   secrets   accept the age recipients, or drill/restore the secrets group
+  remote    accept: let push use an origin on a host that is not GitHub
 
 The full cycle is collect -> diff -> verify -> commit. `collect` and `verify`
 are the first two; without them there is no diff for mode:copy groups and
