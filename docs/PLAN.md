@@ -6691,3 +6691,31 @@ regression cover that already passed. Measured in round 114 with the test file
 of `6a5f923` (191 specs): `ac47c1c` fails 7, `f79a85f` fails 12, `main` fails 22
 (the 5 from #19, the 14 bypass URLs and the 3 empty authorities). Full suite on
 `e610fe1` -- **1835 passed, 0 failed**; rerun on the release tree before the tag.
+
+### Push refuses a host that is not GitHub until it is accepted (2026-12-06)
+
+Contributed by Corey Tyhurst. T89 Phase 1, item 2, as decided in #15.
+
+**The gap.** The privacy gate skipped every push URL that was not GitHub, so a
+NAS over SSH, a self-hosted forge or a lookalike host got every commit unasked.
+
+**The change.** Origin naming a non-GitHub host is refused until `omabackup
+remote accept` records its normalized fetch URL and complete pushurl set in
+`push-trust.json` (state dir, 0600, `kind` per entry). Any change needs a new
+accept. `dest_github_slug` and the new `dest_remote_normal` share one URL
+split. A URL that cannot be read is gated. Local paths are not gated, the same
+trust as a `dir` destination. `status --json` (`config.github.trust`) and
+`verify` (group `remote`, never a failure) show the record by host only. An
+IPv6 literal host is read to its closing bracket, so `git@[::1]:o/r` can be
+accepted; #19's IPv6 and bracket-path controls now accept before they push.
+
+**Specs.** 37 new `it` blocks. On `main`'s `bin` and `lib`, `destinations` --
+**212 passed, 67 failed**. On this branch **279 passed, 0 failed**. Full suite
+in a network-less Arch container -- **1866 passed, 47 failed**, against
+`main`'s **1786 passed, 49 failed** at `19e7280`, same image. No new failing
+name; the Escape TUI spec failed on `main` and passed here (timing). The rest
+are no QEMU, no fonts, and 45 `vault` specs that age 1.4.0's default
+post-quantum `age1pq1` recipients break on `main` too. Not run on a live
+Omarchy session.
+
+No version bump and no `CHANGELOG.md` entry: left to the release commit.
