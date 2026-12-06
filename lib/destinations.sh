@@ -387,6 +387,7 @@ _dest_url_split() {
         if [[ "$auth" == *[\[\]]* ]]; then
             _dest_brackets_ok "${u%%/*}" scp || return 2
             _DU_PATH="${u#*]:}"     # the first colon was inside the IPv6 literal
+            auth="${u%%]:*}]"
         fi
         # scp-like text is copied, not decoded: only a literal `@[` can start a host.
         [[ "$_DU_PATH" == *@\[* ]] && return 2
@@ -400,8 +401,17 @@ _dest_url_split() {
         _DU_USER="${_DU_USER%%:*}"
     fi
     auth="${auth##*@}"
-    _DU_HOST="${auth%%:*}"
-    [[ "$auth" == *:* ]] && _DU_PORT="${auth#*:}"
+    # An IPv6 literal runs to its closing bracket, not to its first colon:
+    # `git@[::1]:o/r` named the host `[`, which no trust record could hold.
+    # _dest_brackets_ok has already held it to a plain literal.
+    if [[ "$auth" == \[* ]]; then
+        _DU_HOST="${auth%%]*}]"
+        rest="${auth#"$_DU_HOST"}"
+        [[ "$rest" == :* ]] && _DU_PORT="${rest#:}"
+    else
+        _DU_HOST="${auth%%:*}"
+        [[ "$auth" == *:* ]] && _DU_PORT="${auth#*:}"
+    fi
     [[ "$_DU_HOST" == *%* ]] && return 2
     # curl turns a non-ASCII host name into ASCII (IDNA, UTS #46 mappings
     # included) before it connects, and this function would compare the raw
@@ -432,8 +442,9 @@ _dest_url_split() {
 #     not trust whatever another helper does with it.
 # Returns 2, printing nothing, for everything _dest_url_split refuses and for
 # what a record cannot name safely: a relative local path (relative to what?),
-# a host that is not a plain DNS name, a non-numeric port, `file://` with a
-# host, an empty path, `.`/`..`/empty segments, or a control character.
+# a host that is neither a plain DNS name nor a plain IPv6 literal, a
+# non-numeric port, `file://` with a host, an empty path, `.`/`..`/empty
+# segments, or a control character.
 # Never prints its input.
 dest_remote_normal() {
     local rc p user=""
@@ -441,7 +452,7 @@ dest_remote_normal() {
     _dest_url_split "$1"; rc=$?
     case $rc in
         0)  [[ "$_DU_SCHEME" == file ]] && return 2
-            [[ "$_DU_HOST" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] || return 2
+            [[ "$_DU_HOST" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ || "$_DU_HOST" =~ ^\[[0-9a-f:.]+\]$ ]] || return 2
             [[ -z "$_DU_PORT" || "$_DU_PORT" =~ ^[0-9]{1,5}$ ]] || return 2
             case "$_DU_SCHEME" in
                 ""|ssh|git+ssh|ssh+git)
@@ -482,9 +493,13 @@ dest_remote_normal() {
 # scheme, port or path -- the only part of a non-GitHub remote this tool
 # prints. `local` for a `file://` remote.
 dest_remote_host() {
-    local h="${1#*::}"
+    local h="$1"
+    # The helper prefix, by the split's own pattern: `${1#*::}` also cut into
+    # an IPv6 literal (`[::1]`).
+    [[ "$h" =~ ^[A-Za-z0-9][A-Za-z0-9+.-]*::(.*)$ ]] && h="${BASH_REMATCH[1]}"
     [[ "$h" == file://* ]] && { printf 'local'; return 0; }
     h="${h#*://}"; h="${h%%/*}"; h="${h##*@}"
+    [[ "$h" == \[* ]] && { printf '%s' "${h%%]*}]"; return 0; }
     printf '%s' "${h%%:*}"
 }
 

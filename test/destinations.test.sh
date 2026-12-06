@@ -299,6 +299,7 @@ _gate_push() {  # _gate_push <home> [push args...]
     local h="$1"; shift
     PATH="$h/fake-bin:$PATH" _dest_env "$h" "$h/repo" push "$@"
 }
+_gate_accept() { _dest_env "$1" "$1/repo" remote accept; }
 
 # public: HTTP 200 is the only proof there is, and it is proof of the wrong thing
 PG1="$(mktemp -d)"; _gate_fixture "$PG1" 'https://github.com/user/dotfiles.git' 200
@@ -534,28 +535,30 @@ it "and the same remote is refused, not skipped, when the repository is public"
 [[ ! -e "$PG6H/git.pushes" && "$PG6H_OUT" == *refusing* ]] && ok \
     || fail "pushed=$([[ -e "$PG6H/git.pushes" ]] && echo yes || echo no) out: $PG6H_OUT"
 
-# Controls: a plain IPv6 literal still reads as "not GitHub" and is pushed to
-# unchanged, with no probe and no refusal.
+# Controls: a plain IPv6 literal still reads as "not GitHub", so once it is
+# accepted (issue #15) it is pushed to unchanged, with no probe and no refusal.
 for PG6F_URL in 'ssh://[::1]/o/r' 'ssh://git@[2001:db8::1]:2222/o/r' 'git@[::1]:o/r'; do
     PG6F="$(mktemp -d)"; _gate_fixture "$PG6F" "$PG6F_URL" 200
+    _gate_accept "$PG6F" >/dev/null
     _gate_push "$PG6F" github >/dev/null
 
-    it "an IPv6 literal origin is still pushed to unchanged, with no probe: $PG6F_URL"
+    it "an IPv6 literal origin, once accepted, is pushed to unchanged, with no probe: $PG6F_URL"
     [[ -e "$PG6F/git.pushes" && ! -e "$PG6F/curl.calls" ]] && ok \
         || fail "pushed=$([[ -e "$PG6F/git.pushes" ]] && echo yes || echo no) probed=$([[ -e "$PG6F/curl.calls" ]] && echo yes || echo no)"
 done
 
 # Controls (review omabackup-112): a bracket that is only part of a directory
-# name is a path, not a host. These are not GitHub, so they are pushed to
-# unchanged with no probe and no refusal.
+# name is a path, not a host. These are not GitHub, so once accepted (issue
+# #15) they are pushed to unchanged with no probe and no refusal.
 for PG6I_URL in 'ssh://git@backup.example/archive[year]/r' 'git@backup.example:archive[year]/r' \
                 'backup.example:archive[year]/r' 'file:///srv/archive[year]/r' \
                 'git@[2001:db8::1]:archive/team@year/r' 'ssh://git@backup.example/archive[year]/team@year/r' \
                 'git@backup.example:archive/team%40%5Byear/r'; do
     PG6I="$(mktemp -d)"; _gate_fixture "$PG6I" "$PG6I_URL" 200
+    _gate_accept "$PG6I" >/dev/null
     _gate_push "$PG6I" github >/dev/null
 
-    it "a bracket in a directory name is a path, so the origin is pushed to unchanged: $PG6I_URL"
+    it "a bracket in a directory name is a path, so the origin, once accepted, is pushed to unchanged: $PG6I_URL"
     [[ -e "$PG6I/git.pushes" && ! -e "$PG6I/curl.calls" ]] && ok \
         || fail "pushed=$([[ -e "$PG6I/git.pushes" ]] && echo yes || echo no) probed=$([[ -e "$PG6I/curl.calls" ]] && echo yes || echo no)"
 done
@@ -620,6 +623,16 @@ assert_eq "$(_norm 'nas.lan:x/r.git')" "ssh://nas.lan/~/x/r.git"
 
 it "a port is part of the address and survives normalization"
 assert_eq "$(_norm 'ssh://git@nas.lan:2222/x/r.git')" "ssh://git@nas.lan:2222/x/r.git"
+
+# An IPv6 literal is a host like any other: read up to its closing bracket, not
+# up to its first colon, or `git@[::1]:o/r` named the host `[` and could never
+# be accepted.
+it "an IPv6 literal host and its port survive normalization"
+assert_eq "$(_norm 'ssh://git@[2001:DB8::1]:2222/o/r')" "ssh://git@[2001:db8::1]:2222/o/r"
+it "an scp-like IPv6 remote is home-relative like any other scp-like remote"
+assert_eq "$(_norm 'git@[::1]:o/r')" "ssh://git@[::1]/~/o/r"
+it "an IPv6 literal host is printed whole, brackets and all"
+assert_eq "$(bash -c 'source lib/destinations.sh; dest_remote_host "ssh://git@[::1]:2222/~/o/r"')" "[::1]"
 
 it "userinfo never survives normalization"
 RN_TOK="$(_norm 'https://u:tok3n@nas.lan/r.git')"
@@ -708,7 +721,6 @@ it "and push still reports overall failure rather than a cheerful zero"
 # accept` records the exact fetch URL and pushurl set, and any change to either
 # needs a new accept. PG11 above stays as it is: a local path is not a host and
 # is still pushed to with no record, the same trust as a `dir` destination.
-_gate_accept() { _dest_env "$1" "$1/repo" remote accept; }
 _pushed() { [[ -e "$1/git.pushes" ]] && printf yes || printf no; }
 
 TR1="$(mktemp -d)"; _gate_fixture "$TR1" 'ssh://nas.lan/backup.git' 404
