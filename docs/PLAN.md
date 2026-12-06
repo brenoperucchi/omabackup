@@ -6691,3 +6691,29 @@ regression cover that already passed. Measured in round 114 with the test file
 of `6a5f923` (191 specs): `ac47c1c` fails 7, `f79a85f` fails 12, `main` fails 22
 (the 5 from #19, the 14 bypass URLs and the 3 empty authorities). Full suite on
 `e610fe1` -- **1835 passed, 0 failed**; rerun on the release tree before the tag.
+
+### `secrets accept` takes post-quantum recipients (2026-12-06)
+
+Contributed by Corey Tyhurst. A fix to the secrets group of 0.5.0.
+
+**The gap.** Since age 1.4, `age-keygen` writes a post-quantum hybrid key
+(`age1pq1`, 1959 characters) unless given `-pq=false`. `_secrets_recipients`
+matched only the 58-character X25519 form, so `secrets accept` refused every
+key a current age makes, and no secret could be synced. Under age 1.4.0, 45
+`vault` specs fail on `main`.
+
+**The change.** Both shapes are matched exactly; the length is checked apart
+from the pattern, because a bound above 255 does not compile in a POSIX regex.
+age will not encrypt to both kinds at once, so a mixed recipients file returns
+5 and is refused at `accept` and at every sync with that reason, not with
+age's error at the first sync. README "Secrets" and DESIGN.md section 6 say so.
+
+**Specs.** 7 new: 4 fail on `main`, 3 are controls (two classic-key specs, and
+a short post-quantum key that `main` refuses for the wrong reason). `vault` on
+`main`'s `bin` and `lib` -- **82 passed, 49 failed**; on this branch **131
+passed, 0 failed**. Full suite in a network-less Arch container with age
+1.4.0 -- **1840 passed, 2 failed** (no QEMU, no fonts), against `main`'s
+**1786 passed, 49 failed** at `19e7280`. Only tested with age 1.4.0. Not run on
+a live Omarchy session.
+
+No version bump and no `CHANGELOG.md` entry: left to the release commit.
