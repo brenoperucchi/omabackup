@@ -723,6 +723,17 @@ it "and push still reports overall failure rather than a cheerful zero"
 # is still pushed to with no record, the same trust as a `dir` destination.
 _pushed() { [[ -e "$1/git.pushes" ]] && printf yes || printf no; }
 
+TR_READ="$(mktemp -d)"; _gate_fixture "$TR_READ" 'https://github.com/user/dotfiles.git' 404
+sed -i '2i\if [[ "$*" == *" remote get-url origin" ]]; then exit 1; fi' "$TR_READ/fake-bin/git"
+TR_READ_STATUS="$(PATH="$TR_READ/fake-bin:$PATH" _dest_env "$TR_READ" "$TR_READ/repo" status --json)"
+it "status reports an unreadable origin when Git cannot read its fetch URL"
+assert_eq "$(jq -r '.config.github.trust.state' <<<"$TR_READ_STATUS")" "unreadable-remote"
+TR_READ_OUT="$(_gate_push "$TR_READ" github)"; TR_READ_RC=$?
+it "push stops before probing or sending when Git cannot read the fetch URL"
+[[ $TR_READ_RC -ne 0 && ! -e "$TR_READ/git.pushes" && ! -e "$TR_READ/curl.calls" \
+    && "$TR_READ_OUT" == *"could not read the fetch and push URLs"* ]] && ok \
+    || fail "rc=$TR_READ_RC pushed=$(_pushed "$TR_READ") out: $TR_READ_OUT"
+
 TR1="$(mktemp -d)"; _gate_fixture "$TR1" 'ssh://nas.lan/backup.git' 404
 TR1_OUT="$(_gate_push "$TR1" github)"; TR1_RC=$?
 

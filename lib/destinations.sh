@@ -553,14 +553,24 @@ _dest_trust_entries() {
         then .entries else error end' -- "$f" 2>/dev/null || return 1
 }
 
-# dest_origin_set: the normalized fetch URL of origin on the first line, then
-# its push URLs, sorted and de-duplicated. 1 when there is no origin, 2 when
-# any URL cannot be normalized (dest_remote_normal).
-dest_origin_set() {
-    local fetch pushes url n out=""
-    [[ -n "${OMABACKUP_REPO:-}" && -d "$OMABACKUP_REPO/.git" ]] || return 1
-    fetch="$(git -C "$OMABACKUP_REPO" remote get-url origin 2>/dev/null)" || return 1
-    pushes="$(git -C "$OMABACKUP_REPO" remote get-url --push --all origin 2>/dev/null)" || return 1
+# Read the effective fetch URL and push URLs together for a single decision.
+# 1 means no repository or origin. 2 means the URLs could not be read.
+_dest_origin_urls() {
+    local fetch pushes remotes
+    [[ -n "${OMABACKUP_REPO:-}" && -e "$OMABACKUP_REPO/.git" ]] || return 1
+    if ! fetch="$(git -C "$OMABACKUP_REPO" remote get-url origin 2>/dev/null)"; then
+        remotes="$(git -C "$OMABACKUP_REPO" remote 2>/dev/null)" || return 2
+        [[ $'\n'"$remotes"$'\n' == *$'\n'origin$'\n'* ]] && return 2
+        return 1
+    fi
+    pushes="$(git -C "$OMABACKUP_REPO" remote get-url --push --all origin 2>/dev/null)" || return 2
+    [[ -n "$fetch" && -n "$pushes" ]] || return 2
+    printf '%s\n%s' "$fetch" "$pushes"
+}
+
+# Normalize the fetched URLs for the trust record, with a sorted, unique push set.
+_dest_normal_origin_set() {
+    local fetch="${1%%$'\n'*}" pushes="${1#*$'\n'}" url n out=""
     n="$(dest_remote_normal "$fetch")" || return 2
     while IFS= read -r url; do
         [[ -n "$url" ]] || continue
@@ -577,37 +587,39 @@ dest_origin_set() {
 #   not-needed         every URL of origin is GitHub or a local path
 #   trusted            a recorded entry names exactly this fetch URL and pushurl set
 #   untrusted          a non-GitHub host, and no entry matches
-#   unreadable-remote  a non-GitHub host beside a URL that cannot be normalized
+#   unreadable-remote  a URL could not be read or normalized
 #   unreadable         the record itself cannot be read
 # Only hosts are ever printed: a path can carry more than anyone meant to show.
 dest_trust_json() {
-    local fetch pushes url set rc entries acc n need=0
-    local -a urls=() hosts=()
-    if [[ -z "${OMABACKUP_REPO:-}" || ! -d "$OMABACKUP_REPO/.git" ]] \
-        || ! fetch="$(git -C "$OMABACKUP_REPO" remote get-url origin 2>/dev/null)"; then
-        printf '{"state":"none","hosts":[],"accepted":null}'
-        return 0
-    fi
-    pushes="$(git -C "$OMABACKUP_REPO" remote get-url --push --all origin 2>/dev/null)"
-    urls=("$fetch")
-    while IFS= read -r url; do [[ -n "$url" ]] && urls+=("$url"); done <<<"$pushes"
+    local urls rc
+    urls="$(_dest_origin_urls)"; rc=$?
+    case "$rc" in
+        0) _dest_trust_for_urls "$urls" ;;
+        1) printf '{"state":"none","hosts":[],"accepted":null}' ;;
+        *) printf '{"state":"unreadable-remote","hosts":[],"accepted":null}' ;;
+    esac
+}
+
+_dest_trust_for_urls() {
+    local origin_urls="$1" url set entries acc n need=0
+    local -a hosts=()
     # A URL that cannot be read is gated too: "cannot tell" never reads as
     # "nothing to check" (review: `foo::https:///x` and `foo::file:///x` went
     # out unasked when only `host` counted).
-    for url in "${urls[@]}"; do
+    while IFS= read -r url; do
+        [[ -n "$url" ]] || continue
         case "$(dest_remote_class "$url")" in
             host) need=1
                   n="$(dest_remote_normal "$url")" && hosts+=("$(dest_remote_host "$n")") ;;
             unreadable) need=1 ;;
         esac
-    done
+    done <<<"$origin_urls"
     _dest_trust_out() {
         jq -nc --arg s "$1" --argjson a "${2:-null}" '{state: $s, hosts: ($ARGS.positional | unique), accepted: $a}' \
             --args "${hosts[@]}"
     }
     (( need )) || { _dest_trust_out not-needed; return 0; }
-    set="$(dest_origin_set)"; rc=$?
-    (( rc == 0 )) || { _dest_trust_out unreadable-remote; return 0; }
+    set="$(_dest_normal_origin_set "$origin_urls")" || { _dest_trust_out unreadable-remote; return 0; }
     entries="$(_dest_trust_entries)" || { _dest_trust_out unreadable; return 0; }
     acc="$(jq -r --arg set "$set" '
         ($set | split("\n") | map(select(length > 0))) as $l
@@ -649,20 +661,24 @@ cmd_remote() {
 
 _remote_accept() {
     require_tools jq git
-    local repo="${OMABACKUP_REPO:-}" trust state set entries rec
-    [[ -n "$repo" && -d "$repo/.git" ]] || die "OMABACKUP_REPO must point at a git repo (got: ${repo:-unset})"
-    trust="$(dest_trust_json)"
+    local repo="${OMABACKUP_REPO:-}" urls trust state set entries rec rc
+    [[ -n "$repo" && -e "$repo/.git" ]] || die "OMABACKUP_REPO must point at a git repo (got: ${repo:-unset})"
+    urls="$(_dest_origin_urls)"; rc=$?
+    case "$rc" in
+        1) die "origin is not set in $(_tilde "$repo") -- nothing to accept" ;;
+        2) die "the URLs of origin could not be read, so they cannot be accepted" ;;
+    esac
+    trust="$(_dest_trust_for_urls "$urls")"
     state="$(jq -r '.state' <<<"$trust" 2>/dev/null)"
     case "$state" in
         trusted|untrusted) ;;
         not-needed)
             printf 'Nothing to accept: origin is GitHub or a local path, and push already checks those without a record.\n'
             return 0 ;;
-        none) die "origin is not set in $(_tilde "$repo") -- nothing to accept" ;;
         unreadable-remote) die "a URL of origin cannot be read as one plain address, so it cannot be accepted" ;;
         *) die "the push trust record at $(_tilde "$(dest_trust_file)") could not be read -- fix or remove it, then run this again" ;;
     esac
-    set="$(dest_origin_set)" || die "the URLs of origin changed while they were being read -- run this again"
+    set="$(_dest_normal_origin_set "$urls")" || die "the URLs of origin could not be normalized"
     entries="$(_dest_trust_entries)" || die "the push trust record could not be read"
     rec="$(jq -c --arg set "$set" --argjson t "$EPOCHSECONDS" '
         ($set | split("\n") | map(select(length > 0))) as $l
@@ -1179,13 +1195,13 @@ _push_dir() {  # _push_dir <id> <bundle> <publish-name>
 # The detail names the repository. The slug is safe to print where the URL is
 # not: dest_github_slug only ever returns [A-Za-z0-9._-]+/[A-Za-z0-9._-]+.
 _push_github_gate() {
-    local urls url slug code rc seen=" " trust state
-    urls="$(git -C "$OMABACKUP_REPO" remote get-url --push --all origin 2>/dev/null)" \
-        || { printf 'push skipped: could not read the push URLs of origin'; return 1; }
-    trust="$(dest_trust_json)"
+    local origin_urls url slug code rc seen=" " trust state
+    origin_urls="$(_dest_origin_urls)" \
+        || { printf 'push skipped: could not read the fetch and push URLs of origin'; return 1; }
+    trust="$(_dest_trust_for_urls "$origin_urls")"
     state="$(jq -r '.state' <<<"$trust" 2>/dev/null)"
     case "$state" in
-        none|not-needed|trusted) ;;
+        not-needed|trusted) ;;
         untrusted)
             printf 'refusing to push: origin points at %s, which is not GitHub and not trusted -- review it, then run: omabackup remote accept' \
                 "$(jq -r '.hosts | join(", ")' <<<"$trust" 2>/dev/null)"
@@ -1220,7 +1236,7 @@ _push_github_gate() {
             *) printf 'push skipped: could not confirm that github.com/%s is not public (HTTP %s)' "$slug" "$code"
                return 1 ;;
         esac
-    done <<<"$urls"
+    done <<<"${origin_urls#*$'\n'}"
     return 0
 }
 

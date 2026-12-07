@@ -5546,6 +5546,12 @@ lists staged) predates this change and stays open. `collect` 72/0.
 
 No version bump and no `CHANGELOG.md` entry: left to the release commit.
 
+Follow-up review: `push` and `remote accept` require a complete read of
+origin's fetch and push URLs. The push trust and GitHub visibility checks use
+the same URLs for each decision. `status` reports an origin it cannot read as
+unreadable. Git still resolves `origin` when the transport starts. Local
+paths, including mounted filesystems, keep the same policy as `dir`.
+
 ### Secret scan before the commit, not only before the push (2026-09-30)
 
 Prerequisite for the three new default groups (`audio`, systemd unit content,
