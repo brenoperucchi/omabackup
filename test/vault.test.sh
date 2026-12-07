@@ -424,25 +424,18 @@ VOUT="$(_v_env "$VC3" secrets accept)"; VRC=$?
 it "accept refuses a key with a space inside it"
 [[ "$VRC" != 0 && ! -e "$VC3/.state/secrets-recipients.accepted" ]] && ok || fail "rc=$VRC: $VOUT"
 
-# Since age 1.4, age-keygen writes a post-quantum hybrid key (ML-KEM-768 plus
-# X25519: `age1pq1` and 1952 more characters) unless told -pq=false, and age
-# refuses to encrypt to post-quantum and classic recipients at once. Each kind
-# is accepted on its own; a file mixing them is refused at accept, with the
-# reason, not by age at the first sync. The keys here name their kind
-# explicitly, so these specs do not move with age-keygen's default.
-VQ="$(mktemp -d)"; VQM="vaultmark$RANDOM$RANDOM"; _v_home "$VQ" "$VQM"
-age-keygen -pq=true -o "$VQ/ids/pq.txt" 2>/dev/null
-VQK="$(age-keygen -y "$VQ/ids/pq.txt")"
-printf '# post-quantum\n%s\n' "$VQK" >"$VQ/.config/omabackup/secrets/recipients.txt"
-VOUT="$(_v_env "$VQ" secrets accept)"; VRC=$?
-it "accept takes a post-quantum recipient, the kind age-keygen writes by default since age 1.4"
-[[ "$VRC" == 0 && "$VOUT" == *"$VQK"* ]] && ok || fail "rc=$VRC: ${VOUT:0:300}"
-VOUT="$(_v_env "$VQ" sync --commit)"
-it "and the sync seals the secret so the post-quantum identity alone decrypts it"
-assert_eq "$(age -d -i "$VQ/ids/pq.txt" "$VQ/repo/secrets/age/app.env.age" 2>/dev/null)" "TOKEN=$VQM"
-
+# age 1.3 added opt-in hybrid keys. In 1.4 they became the default.
+# Keep the classic control on all versions, and run the hybrid cases when
+# age-keygen supports them.
+VQ_CLASSIC_ARGS=()
+VQ_SUPPORTS_PQ=0
+VQ_KEYGEN_HELP="$(age-keygen -help 2>&1)"
+case "$VQ_KEYGEN_HELP" in
+    *-pq=false*) VQ_SUPPORTS_PQ=1; VQ_CLASSIC_ARGS=(-pq=false) ;;
+    *'[-pq]'*) VQ_SUPPORTS_PQ=1 ;;
+esac
 VQX="$(mktemp -d)"; VQXM="vaultmark$RANDOM$RANDOM"; _v_home "$VQX" "$VQXM"
-age-keygen -pq=false -o "$VQX/ids/x.txt" 2>/dev/null
+age-keygen "${VQ_CLASSIC_ARGS[@]}" -o "$VQX/ids/x.txt" 2>/dev/null
 age-keygen -y "$VQX/ids/x.txt" >"$VQX/.config/omabackup/secrets/recipients.txt"
 VOUT="$(_v_env "$VQX" secrets accept)"; VRC=$?
 it "accept still takes a classic X25519 recipient"
@@ -451,20 +444,35 @@ _v_env "$VQX" sync --commit >/dev/null
 it "and the classic identity alone decrypts what the sync sealed"
 assert_eq "$(age -d -i "$VQX/ids/x.txt" "$VQX/repo/secrets/age/app.env.age" 2>/dev/null)" "TOKEN=$VQXM"
 
-VQM2="$(mktemp -d)"; _v_home "$VQM2" "x"
-{ printf '%s\n' "$VQK"; age-keygen -y "$VQX/ids/x.txt"; } >"$VQM2/.config/omabackup/secrets/recipients.txt"
-VOUT="$(_v_env "$VQM2" secrets accept)"; VRC=$?
-it "accept refuses a file that mixes post-quantum and classic recipients, and says so"
-[[ "$VRC" != 0 && "$VOUT" == *"mixes post-quantum"* && ! -e "$VQM2/.state/secrets-recipients.accepted" ]] && ok \
-    || fail "rc=$VRC: ${VOUT:0:300}"
-VOUT="$(_v_env "$VQM2" sync --commit)"; VRC=$?
-it "and a sync names the same reason instead of handing age a set it cannot use"
-[[ "$VRC" != 0 && "$VOUT" == *"mixes post-quantum"* ]] && ok || fail "rc=$VRC: ${VOUT:0:300}"
+if (( VQ_SUPPORTS_PQ )); then
+    VQ="$(mktemp -d)"; VQM="vaultmark$RANDOM$RANDOM"; _v_home "$VQ" "$VQM"
+    age-keygen -pq=true -o "$VQ/ids/pq.txt" 2>/dev/null
+    VQK="$(age-keygen -y "$VQ/ids/pq.txt")"
+    printf '# post-quantum\n%s\n' "$VQK" >"$VQ/.config/omabackup/secrets/recipients.txt"
+    VOUT="$(_v_env "$VQ" secrets accept)"; VRC=$?
+    it "accept takes a post-quantum recipient, the kind age-keygen writes by default since age 1.4"
+    [[ "$VRC" == 0 && "$VOUT" == *"$VQK"* ]] && ok || fail "rc=$VRC: ${VOUT:0:300}"
+    VOUT="$(_v_env "$VQ" sync --commit)"
+    it "and the sync seals the secret so the post-quantum identity alone decrypts it"
+    assert_eq "$(age -d -i "$VQ/ids/pq.txt" "$VQ/repo/secrets/age/app.env.age" 2>/dev/null)" "TOKEN=$VQM"
 
-printf '%s\n' "${VQK:0:1958}" >"$VQM2/.config/omabackup/secrets/recipients.txt"
-VOUT="$(_v_env "$VQM2" secrets accept)"; VRC=$?
-it "accept refuses a post-quantum key one character short"
-[[ "$VRC" != 0 && ! -e "$VQM2/.state/secrets-recipients.accepted" ]] && ok || fail "rc=$VRC: ${VOUT:0:300}"
+    VQM2="$(mktemp -d)"; _v_home "$VQM2" "x"
+    { printf '%s\n' "$VQK"; age-keygen -y "$VQX/ids/x.txt"; } >"$VQM2/.config/omabackup/secrets/recipients.txt"
+    VOUT="$(_v_env "$VQM2" secrets accept)"; VRC=$?
+    it "accept refuses a file that mixes post-quantum and classic recipients, and says so"
+    [[ "$VRC" != 0 && "$VOUT" == *"mixes post-quantum"* && ! -e "$VQM2/.state/secrets-recipients.accepted" ]] && ok \
+        || fail "rc=$VRC: ${VOUT:0:300}"
+    VOUT="$(_v_env "$VQM2" sync --commit)"; VRC=$?
+    it "and a sync names the same reason instead of handing age a set it cannot use"
+    [[ "$VRC" != 0 && "$VOUT" == *"mixes post-quantum"* ]] && ok || fail "rc=$VRC: ${VOUT:0:300}"
+
+    printf '%s\n' "${VQK:0:1958}" >"$VQM2/.config/omabackup/secrets/recipients.txt"
+    VOUT="$(_v_env "$VQM2" secrets accept)"; VRC=$?
+    it "accept refuses a post-quantum key one character short"
+    [[ "$VRC" != 0 && ! -e "$VQM2/.state/secrets-recipients.accepted" ]] && ok || fail "rc=$VRC: ${VOUT:0:300}"
+else
+    printf '  Skipping post-quantum recipient specs (requires age-keygen 1.3 or newer)\n'
+fi
 
 # A drill proves one identity at a time.
 cat "$VH/ids/a.txt" "$VH/ids/b.txt" >"$VH/ids/ab.txt"

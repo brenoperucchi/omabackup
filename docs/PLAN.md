@@ -5546,6 +5546,10 @@ lists staged) predates this change and stays open. `collect` 72/0.
 
 No version bump and no `CHANGELOG.md` entry: left to the release commit.
 
+Follow-up review: age 1.3 supports post-quantum keys through `age-keygen -pq`,
+and 1.4 generates them by default. The vault suite exercises classic keys on
+older versions and adds the hybrid cases when `age-keygen` supports them.
+
 ### Secret scan before the commit, not only before the push (2026-09-30)
 
 Prerequisite for the three new default groups (`audio`, systemd unit content,

@@ -178,9 +178,11 @@ omabackup secrets drill -i identity-a.txt
 omabackup secrets restore -i identity-a.txt [--apply] [--force]
 ```
 
-Since age 1.4, `age-keygen` makes a post-quantum key (`age1pq1…`) unless you
-pass `-pq=false`. Either kind works, but age cannot encrypt to both at once, so
-keep every key in `recipients.txt` the same kind.
+Post-quantum keys (`age1pq1…`) require age 1.3 or later to encrypt and decrypt.
+In age 1.4, `age-keygen` started making these keys by default. On age 1.4 or
+later, pass `-pq=false` when adding a key to a classic recipients file. Keep
+every key in `recipients.txt` the same kind, since age cannot encrypt to both
+kinds at once.
 
 ```json
 {"schemaVersion":1,"files":[{"live":"~/.config/rclone/rclone.conf","name":"rclone.conf"}]}
