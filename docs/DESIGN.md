@@ -262,6 +262,11 @@ and whoever controls the backup repo must not be able to add a recipient and
 receive the next sync's secrets. A changed recipients file stops the sync until
 `omabackup secrets accept` records it again.
 
+A recipient is either a classic X25519 key (`age1…`) or the post-quantum
+hybrid key that `age-keygen` writes by default since age 1.4 (`age1pq1…`).
+age will not encrypt one file to both kinds, so a recipients file that mixes
+them is refused at `accept` and at every sync, with that reason.
+
 The timer needs only the public keys, which closes the `age -p` problem of
 §11.4. The plaintext is read once into a private directory, hashed and
 encrypted from that copy, then removed. The hash stays in local state and is

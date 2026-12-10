@@ -47,9 +47,21 @@ _secrets_is_age() {
 _secrets_sha() { sha256sum -- "$1" 2>/dev/null | cut -d' ' -f1; }
 
 # The recipient lines, comments and blank lines dropped. Fails on any line
-# that is not an age X25519 public key: a typo would otherwise be skipped by
-# nobody and rejected by age only at encrypt time, or worse, accepted as a
-# recipient nobody holds.
+# that is not an age public key: a typo would otherwise be skipped by nobody
+# and rejected by age only at encrypt time, or worse, accepted as a recipient
+# nobody holds.
+#
+# Two kinds are understood, each by its exact shape: the classic X25519 key
+# (`age1` and 58 characters) and the post-quantum hybrid key age-keygen writes
+# by default since age 1.4 (`age1pq1` and 1952 characters, ML-KEM-768 plus
+# X25519). The X25519-only pattern refused every key a current age-keygen
+# makes, so `secrets accept` failed for anyone who followed the README; found
+# when the test image moved to age 1.4.0 and 45 vault specs failed on main.
+# The length is checked apart from the pattern because a bound above 255 does
+# not compile in a POSIX regex. age will not encrypt to both kinds at once
+# ("can't mix post-quantum and classic recipients"), so a file holding both
+# returns 5 here, with its own reason, instead of passing accept and failing
+# every sync with age's message.
 #
 # With "strict" each key also goes through age's own parser, which checks the
 # bech32 checksum the pattern cannot (review 87). accept is strict; the sync
@@ -57,19 +69,26 @@ _secrets_sha() { sha256sum -- "$1" 2>/dev/null | cut -d' ' -f1; }
 # would reject cannot break it later.
 _secrets_recipients() {  # _secrets_recipients [strict]
     [[ -f "$SECRETS_RECIPIENTS" && ! -L "$SECRETS_RECIPIENTS" ]] || return 2
-    local line out=""
+    local line out="" classic=0 pq=0
     while IFS= read -r line || [[ -n "$line" ]]; do
         line="${line%%#*}"
         line="${line#"${line%%[![:space:]]*}"}"
         line="${line%"${line##*[![:space:]]}"}"
         [[ -n "$line" ]] || continue
-        [[ "$line" =~ ^age1[02-9ac-hj-np-z]{58}$ ]] || return 3
+        if [[ "$line" =~ ^age1[02-9ac-hj-np-z]{58}$ ]]; then
+            classic=1
+        elif [[ ${#line} == 1959 && "$line" =~ ^age1pq1[02-9ac-hj-np-z]+$ ]]; then
+            pq=1
+        else
+            return 3
+        fi
         if [[ "${1:-}" == strict ]]; then
             age -r "$line" -o /dev/null </dev/null 2>/dev/null || return 3
         fi
         out+="$line"$'\n'
     done <"$SECRETS_RECIPIENTS"
     [[ -n "$out" ]] || return 3
+    (( classic && pq )) && return 5
     printf '%s' "$out"
 }
 
@@ -102,6 +121,7 @@ _secrets_recipients_why() {
         2) printf 'no recipients file at %s' "$(_tilde "$SECRETS_RECIPIENTS")" ;;
         3) printf '%s holds a line that is not an age public key, or no key at all' "$(_tilde "$SECRETS_RECIPIENTS")" ;;
         4) printf 'the recipients in %s were never accepted, or changed since -- review them and run: omabackup secrets accept' "$(_tilde "$SECRETS_RECIPIENTS")" ;;
+        5) printf '%s mixes post-quantum (age1pq1...) and classic recipients, and age encrypts to one kind at a time -- keep one kind' "$(_tilde "$SECRETS_RECIPIENTS")" ;;
         *) printf 'the recipients could not be checked' ;;
     esac
 }
