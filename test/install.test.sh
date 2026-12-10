@@ -98,6 +98,19 @@ it "install refuses a linked unit before writing other units or calling systemct
    && ! -e "$IL/.config/systemd/user/omabackup-sync.service" \
    && $(cat "$IL/personal.conf") == 'keep this configuration' ]] && ok || fail "rc=$ILRC: $ILOUT"
 
+IE="$(mktemp -d)"; _stub_systemctl "$IE/stub" inactive
+git init -q "$IE/repo"
+mkdir -p "$IE/tool" "$IE/.config/systemd/user"
+cp -r bin lib systemd groups.default.json secrets.deny.json "$IE/tool/"
+printf 'existing unit\n' >"$IE/.config/systemd/user/omabackup-sync.service"
+: >"$IE/tool/systemd/omabackup-push.timer"
+IEOUT="$(HOME="$IE" OMABACKUP_ROOT="$IE/tool" OMABACKUP_GROUPS="$IE/tool/groups.default.json" \
+    OMABACKUP_STATE="$IE/.state" OMABACKUP_SYSTEMCTL="$IE/stub/systemctl" OMABACKUP_REPO="$IE/repo" \
+    XDG_RUNTIME_DIR=/nonexistent bash "$IE/tool/bin/omabackup" install 2>&1)"; IERC=$?
+it "install with an empty unit template leaves the existing units untouched"
+[[ $IERC != 0 && "$IEOUT" == *"omabackup-push.timer"* && ! -e "$IE/stub/calls.log" \
+   && $(cat "$IE/.config/systemd/user/omabackup-sync.service") == 'existing unit' ]] && ok || fail "rc=$IERC: $IEOUT"
+
 # ── not being scheduled is a visible state ──────────────────────────────────
 # The whole point. A tool that is installed but that nothing runs is a backup
 # that reports coverage and saves nothing.

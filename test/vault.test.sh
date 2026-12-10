@@ -310,6 +310,19 @@ it "apply without force preserves a file that appears during the final write"
 [[ "$VRC" != 0 && $(cat "$VR/.config/app/app.env") == 'created during apply' ]] && ok || fail "rc=$VRC: $VOUT"
 rm -f -- "$VR/.config/app/app.env"
 
+VR_FORCE_PLAN="$(_v_env "$VR" secrets restore -i "$VH/ids/b.txt" --force | _v_plan_id)"
+printf 'kept with force\n' >"$VR/.config/app/app.env"
+VOUT="$(_v_env "$VR" secrets restore -i "$VH/ids/b.txt" --apply --force --plan-id "$VR_FORCE_PLAN")"; VRC=$?
+it "force cannot turn a reviewed creation into a replacement"
+[[ "$VRC" != 0 && "$VOUT" == *"restore plan changed"* \
+   && $(cat "$VR/.config/app/app.env") == 'kept with force' ]] && ok || fail "rc=$VRC: $VOUT"
+rm -f -- "$VR/.config/app/app.env"
+
+VOUT="$(PATH="$VR/shim:$PATH" _v_env "$VR" secrets restore -i "$VH/ids/b.txt" --apply --force --plan-id "$VR_FORCE_PLAN")"; VRC=$?
+it "a reviewed creation preserves a file created during publication even with force"
+[[ "$VRC" != 0 && $(cat "$VR/.config/app/app.env") == 'created during apply' ]] && ok || fail "rc=$VRC: $VOUT"
+rm -f -- "$VR/.config/app/app.env"
+
 VOUT="$(_v_env "$VR" secrets restore -i "$VH/ids/b.txt" --apply --plan-id "$VR_PLAN")"; VRC=$?
 it "restore --apply with identity B writes the secret back to its live path"
 [[ "$VRC" == 0 && "$(cat "$VR/.config/app/app.env" 2>/dev/null)" == "TOKEN=$VM-again" ]] && ok || fail "rc=$VRC: $VOUT"
@@ -518,6 +531,29 @@ if (( VQ_SUPPORTS_PQ )); then
     VOUT="$(_v_env "$VQM2" secrets accept)"; VRC=$?
     it "accept refuses a post-quantum key one character short"
     [[ "$VRC" != 0 && ! -e "$VQM2/.state/secrets-recipients.accepted" ]] && ok || fail "rc=$VRC: ${VOUT:0:300}"
+
+    VMANY="$(mktemp -d)"; _v_home "$VMANY" "large recipient header"
+    VMANY_FROM="$VMANY/repo/secrets/age"; mkdir -p "$VMANY_FROM"
+    {
+        printf '%s\n' "$VQK"
+        for ((VKEY=1; VKEY<768; VKEY++)); do
+            age-keygen -pq 2>&1 >/dev/null | sed -n 's/^Public key: //p'
+        done
+    } >"$VMANY/recipients"
+    head -c 1048576 /dev/zero | age -R "$VMANY/recipients" -o "$VMANY_FROM/wide.age"
+    printf '%s\n' '{"schemaVersion":1,"files":[{"name":"wide","live":"~/wide.bin"}]}' \
+        | age -r "$VQK" -o "$VMANY_FROM/_index.age"
+    VOUT="$(_v_reviewed_restore _v_env "$VMANY" secrets restore -i "$VQ/ids/pq.txt")"; VRC=$?
+    it "restore accepts a valid large post-quantum recipient header"
+    [[ "$VRC" == 0 && $(stat -c %s "$VMANY_FROM/wide.age") -gt 2097152 \
+       && $(stat -c %s "$VMANY/wide.bin") == 1048576 ]] && ok || fail "rc=$VRC: $VOUT"
+
+    rm -f -- "$VMANY/wide.bin"
+    truncate -s 33554433 "$VMANY_FROM/wide.age"
+    VOUT="$(_v_env "$VMANY" secrets restore -i "$VQ/ids/pq.txt")"; VRC=$?
+    it "restore reports the encrypted size limit before issuing a plan ID"
+    [[ "$VRC" != 0 && "$VOUT" == *"exceeds 32 MiB encrypted"* && "$VOUT" != *"Plan ID:"* ]] \
+        && ok || fail "rc=$VRC: $VOUT"
 else
     printf '  Skipping post-quantum recipient specs (requires age-keygen 1.3 or newer)\n'
 fi

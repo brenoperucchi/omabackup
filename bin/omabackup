@@ -1961,9 +1961,9 @@ _rewrite_execstart() {
                 || die "unit template has an ExecStart this does not understand: $line"
             local rest="${line#*/bin/omabackup}"
             rest="${rest# }"
-            printf 'ExecStart=%s%s\n' "$exe" "${rest:+ $rest}"
+            printf 'ExecStart=%s%s\n' "$exe" "${rest:+ $rest}" || return 1
         else
-            printf '%s\n' "$line"
+            printf '%s\n' "$line" || return 1
         fi
     done <"$file"
 }
@@ -1986,7 +1986,7 @@ _install_owned_file() {
 _install_write_unit() {
     local source="$1" dest="$2" tmp
     tmp="$(mktemp -- "${dest%/*}/.omabackup-unit.XXXXXX")" || return 1
-    if ( _rewrite_execstart "$source" ) >"$tmp" && chmod 644 -- "$tmp" \
+    if ( _rewrite_execstart "$source" ) >"$tmp" && [[ -s "$tmp" ]] && chmod 644 -- "$tmp" \
         && _install_owned_file "$dest" && mv -fT -- "$tmp" "$dest"; then
         return 0
     fi
@@ -2012,7 +2012,7 @@ cmd_install() {
 
     local -a units=(omabackup-sync.service omabackup-sync.timer omabackup-push.service omabackup-push.timer)
     for u in "${units[@]}"; do
-        [[ -f "$src/$u" ]] || die "missing unit template: $u"
+        [[ -f "$src/$u" && -s "$src/$u" ]] || die "missing or empty unit template: $u"
         _install_owned_file "$unit_dir/$u" || die "unsafe existing unit: $(_tilde "$unit_dir/$u")"
     done
 

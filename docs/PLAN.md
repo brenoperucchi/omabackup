@@ -6732,3 +6732,10 @@ passed, 0 failed**. Full suite in a network-less Arch container with age
 a live Omarchy session.
 
 No version bump and no `CHANGELOG.md` entry: left to the release commit.
+
+Round 117 identified three follow-ups. The plan now distinguishes creation
+from replacement per entry, including when force is requested. The shared
+ciphertext limit leaves room for large age recipient headers while the
+plaintext limit remains 1 MiB. Unit installation also refuses empty templates
+before any unit is replaced. Both restore actions use a bounded private copy
+and require the approved ciphertext digest again immediately before writing.
