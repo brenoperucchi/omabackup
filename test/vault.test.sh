@@ -297,6 +297,25 @@ it "apply refuses when the index names a different destination from the preview"
    && ! -e "$VR/.config/app/app.env" && ! -e "$VR/.config/app/new.env" ]] && ok || fail "rc=$VRC: $VOUT"
 mv -T -- "$VR/original-index.age" "$VR_INDEX"
 
+mkdir -p "$VR/refresh"
+printf 'updated backup\n' | age -r "$(age-keygen -y "$VH/ids/b.txt")" >"$VR/refresh/updated.age"
+cat >"$VR/refresh/head" <<'SH'
+#!/bin/bash
+if [[ "${!#}" == "$HOME/repo/secrets/age/app.env.age" ]]; then
+    if [[ -e "$HOME/refresh/read-once" ]]; then
+        : >"$HOME/refresh/read-twice"
+        exec /usr/bin/head -c "$2" -- "$HOME/refresh/updated.age"
+    fi
+    : >"$HOME/refresh/read-once"
+fi
+exec /usr/bin/head "$@"
+SH
+chmod +x "$VR/refresh/head"
+VOUT="$(PATH="$VR/refresh:$PATH" _v_env "$VR" secrets restore -i "$VH/ids/b.txt" --apply --plan-id "$VR_PLAN")"; VRC=$?
+it "apply checks the same ciphertext again before publishing the file"
+[[ "$VRC" != 0 && "$VOUT" == *"could not be written"* && -e "$VR/refresh/read-twice" \
+   && ! -e "$VR/.config/app/app.env" ]] && ok || fail "rc=$VRC: $VOUT"
+
 mkdir -p "$VR/shim"
 cat >"$VR/shim/ln" <<'SH'
 #!/bin/bash
@@ -974,7 +993,14 @@ it "restore refuses an index larger than 1 MiB"
 _v_index "$VB" "$(jq -nc '{schemaVersion:1, files:[range(1001) | {name:"n\(.)", live:"~/.config/n\(.)"}]}')"
 VOUT="$(_v_plan "$VB" "$VB/home")"; VRC=$?
 it "restore refuses an index with more than 1000 entries"
-[[ "$VRC" != 0 && "$VOUT" == *"index"* ]] && ok || fail "rc=$VRC: $VOUT"
+[[ "$VRC" != 0 && "$VOUT" == *"not one this build understands"* ]] && ok || fail "rc=$VRC: $VOUT"
+for VDOC in '{"schemaVersion":1,"files":[]}' '{"schemaVersion":2,"files":[]}'; do
+    _v_index "$VB" "$VDOC"$'\n''{"schemaVersion":1,"files":[]}'
+    VOUT="$(_v_plan "$VB" "$VB/home")"; VRC=$?
+    it "restore refuses multiple JSON values in the index (first value $VDOC)"
+    [[ "$VRC" != 0 && "$VOUT" == *"not one this build understands"* && "$VOUT" != *"Plan ID:"* ]] \
+        && ok || fail "rc=$VRC: $VOUT"
+done
 
 mkdir -p "$VB/slow"; printf '#!/bin/bash\nexec sleep 20\n' >"$VB/slow/age"; chmod +x "$VB/slow/age"
 _v_index "$VB" '{"schemaVersion":1,"files":[]}'

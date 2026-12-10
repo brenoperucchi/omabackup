@@ -236,3 +236,11 @@ it "and systemd accepts whatever it did write"
 SDOUT="$(XDG_RUNTIME_DIR="$TH/runtime" systemd-analyze --user verify "$TH/.config/systemd/user/omabackup-sync.service" 2>&1 \
          | grep -v 'not found' || true)"
 assert_eq "$SDOUT" ""
+
+printf '[Service]\nType=oneshot\nExecStart=%%h/x/bin/omabackup sync' >"$TROOT/systemd/omabackup-sync.service"
+TNL_OUT="$(HOME="$TH" OMABACKUP_ROOT="$TROOT" OMABACKUP_GROUPS="$TROOT/groups.default.json" \
+    OMABACKUP_STATE="$TH/.state" OMABACKUP_SYSTEMCTL="$TS/systemctl" OMABACKUP_REPO="$TR" \
+    XDG_RUNTIME_DIR=/nonexistent bash "$TROOT/bin/omabackup" install 2>&1)"; TNL_RC=$?
+it "install preserves the final ExecStart even without a trailing newline"
+[[ $TNL_RC == 0 ]] && grep -Fxq "ExecStart=$TROOT/bin/omabackup sync" "$TH/.config/systemd/user/omabackup-sync.service" \
+    && ok || fail "rc=$TNL_RC: $TNL_OUT"

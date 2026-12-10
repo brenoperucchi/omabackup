@@ -618,7 +618,6 @@ _secrets_snapshot_cipher() {
 # a copy of its ciphertext for the plan ID, while drill only needs plaintext.
 _secrets_open_index() {
     local index="$_SA_FROM/_index.age" rc
-    _secrets_is_age "$index" || die "no encrypted index at $(_tilde "$index")"
     _secrets_tmp_make || die "could not create a private directory"
     if [[ "${1:-}" == restore ]]; then
         _secrets_snapshot_cipher "$index" "$_SECRETS_TMPDIR/_index.age"; rc=$?
@@ -626,16 +625,18 @@ _secrets_open_index() {
         (( rc == 0 )) || die "could not read the encrypted restore index"
         index="$_SECRETS_TMPDIR/_index.age"
     fi
+    _secrets_is_age "$index" || die "no encrypted index at $(_tilde "$_SA_FROM/_index.age")"
     _secrets_decrypt "$index" "$_SECRETS_TMPDIR/index.json"; rc=$?
     (( rc == 3 )) && { _secrets_tmp_clean; die "the secrets index is larger than 1 MiB -- not one this tool wrote"; }
     (( rc == 0 )) \
         || { _secrets_tmp_clean; die "this identity cannot decrypt the secrets index -- it is not one of its recipients"; }
     # No control characters anywhere: the plan is printed for a person to
     # read, and an index can be forged (review 91).
-    jq -e --argjson max "$SECRETS_MAX_ENTRIES" '.schemaVersion == 1 and (.files | type == "array") and (.files | length <= $max)
+    jq -es --argjson max "$SECRETS_MAX_ENTRIES" 'length == 1 and (.[0] |
+           .schemaVersion == 1 and (.files | type == "array") and (.files | length <= $max)
            and all(.files[]; (.name | type == "string") and (.live | type == "string")
                    and ((.mode // "600") | type == "string")
-                   and ([.name, .live, (.mode // "600")] | all(test("[[:cntrl:]]") | not)))' \
+                   and ([.name, .live, (.mode // "600")] | all(test("[[:cntrl:]]") | not))))' \
         "$_SECRETS_TMPDIR/index.json" >/dev/null 2>&1 \
         || { _secrets_tmp_clean; die "the secrets index is not one this build understands"; }
 }

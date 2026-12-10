@@ -1950,7 +1950,7 @@ _rewrite_execstart() {
         die "the tool path contains a single quote, which systemd cannot express: $exe"
     fi
     [[ "$exe" == *[[:space:]]* ]] && exe="'$exe'"
-    while IFS= read -r line; do
+    while IFS= read -r line || [[ -n "$line" ]]; do
         if [[ "$line" == ExecStart=* ]]; then
             # The arguments are whatever follows the marker. Taking them with
             # ${line##*/bin/omabackup } silently returned the WHOLE line when

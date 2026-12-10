@@ -6739,3 +6739,9 @@ ciphertext limit leaves room for large age recipient headers while the
 plaintext limit remains 1 MiB. Unit installation also refuses empty templates
 before any unit is replaced. Both restore actions use a bounded private copy
 and require the approved ciphertext digest again immediately before writing.
+
+Round 118 covered additional input handling. Restore checks the index header
+on the bounded private copy and requires one top-level JSON value. The install
+renderer now processes a final directive without a terminating newline. A
+restore spec changes the source between the two reads in apply and checks
+that the final digest comparison preserves the destination.
