@@ -336,7 +336,8 @@ assert_not_contains "$VOUT" "$VM"
 printf 'TOKEN=local-edit\n' >"$VR/.config/app/app.env"
 VOUT="$(_v_env "$VR" secrets restore -i "$VH/ids/b.txt" --apply)"; VRC=$?
 it "restore refuses to overwrite a live file that differs"
-[[ "$VRC" != 0 && "$(cat "$VR/.config/app/app.env")" == "TOKEN=local-edit" ]] && ok || fail "rc=$VRC: $VOUT"
+[[ "$VRC" != 0 && "$VOUT" == *"exists and differs"* \
+   && "$(cat "$VR/.config/app/app.env")" == "TOKEN=local-edit" ]] && ok || fail "rc=$VRC: $VOUT"
 
 VOUT="$(_v_reviewed_restore _v_env "$VR" secrets restore -i "$VH/ids/b.txt" --force)"; VRC=$?
 it "and overwrites it with --force"
@@ -574,7 +575,7 @@ printf '{"schemaVersion":1,"files":[{"name":"x","live":"~/link/x","mode":"600"}]
 VOUT="$(HOME="$VS1/home" OMABACKUP_GROUPS="$VS1/g.json" OMABACKUP_STATE="$VS1/home/.state" OMABACKUP_REPO="$VS1/repo" \
     XDG_RUNTIME_DIR=/nonexistent OMABACKUP_LOG_SKIP=1 "$OB" secrets restore -i "$VH/ids/a.txt" --apply --force 2>&1)"; VRC=$?
 it "restore refuses a destination whose parent is a symlink out of ~/"
-[[ "$VRC" != 0 && ! -e "$VS1/outside/x" ]] && ok || fail "rc=$VRC: $VOUT"
+[[ "$VRC" != 0 && "$VOUT" == *"resolves outside"* && ! -e "$VS1/outside/x" ]] && ok || fail "rc=$VRC: $VOUT"
 
 VS2="$(mktemp -d)"; mkdir -p "$VS2/repo/secrets/age" "$VS2/home"; cp "$VH/g.json" "$VS2/g.json"
 printf 'victim\n' >"$VS2/victim"; chmod 644 "$VS2/victim"
@@ -1036,7 +1037,8 @@ for VD in repo other; do
 done
 _v_rplan() {  # _v_rplan <live> [--apply] [--from dir]: restore with OMABACKUP_REPO=~/repo
     local live="$1"; shift
-    jq -nc --arg l "$live" '{schemaVersion:1, files:[{name:"q", live:$l}]}' | age -r "$VFA" -o "$VR/home/repo/secrets/age/_index.age"
+    jq -nc --arg l "$live" '{schemaVersion:1, files:[{name:"q", live:$l}]}' \
+        | age -r "$VFA" >"$VR/home/repo/secrets/age/_index.age"
     cp "$VR/home/repo/secrets/age/_index.age" "$VR/home/other/secrets/age/_index.age"
     HOME="$VR/home" OMABACKUP_GROUPS="$VR/g.json" OMABACKUP_STATE="$VR/home/.state" OMABACKUP_REPO="$VR/home/repo" \
         XDG_RUNTIME_DIR=/nonexistent OMABACKUP_LOG_SKIP=1 "$OB" secrets restore -i "$VH/ids/a.txt" "$@" 2>&1
@@ -1045,14 +1047,15 @@ VOUT="$(_v_rplan "~/repo/leaked.env")"; VRC=$?
 it "the restore plan refuses a destination inside the backup repo"
 [[ "$VRC" != 0 && "$VOUT" == *"backup"* && "$VOUT" != *"would be written"* ]] && ok || fail "rc=$VRC: $VOUT"
 VOUT="$(_v_rplan "~/repo/leaked.env" --apply)"; VRC=$?
-it "and --apply writes nothing there, not even a temporary"
-[[ "$VRC" != 0 && -z "$(find "$VR/home/repo" -name 'leaked.env' -o -name '.omabackup-restore.*')" ]] && ok || fail "rc=$VRC: $VOUT"
-VOUT="$(_v_rplan "~/link/leaked.env" --apply)"; VRC=$?
-it "and so is the backup repo reached through a symlink"
-[[ "$VRC" != 0 && ! -e "$VR/home/repo/leaked.env" ]] && ok || fail "rc=$VRC: $VOUT"
-VOUT="$(_v_rplan "~/other/leaked.env" --apply --from "$VR/home/other/secrets/age")"; VRC=$?
-it "and so is the git tree that --from points into"
-[[ "$VRC" != 0 && ! -e "$VR/home/other/leaked.env" ]] && ok || fail "rc=$VRC: $VOUT"
+it "and --apply refuses the backup repo before writing even a temporary"
+[[ "$VRC" != 0 && "$VOUT" == *"inside the backup"* \
+    && -z "$(find "$VR/home/repo" -name 'leaked.env' -o -name '.omabackup-restore.*')" ]] && ok || fail "rc=$VRC: $VOUT"
+VOUT="$(_v_rplan "~/link/leaked.env")"; VRC=$?
+it "the plan refuses the backup repo reached through a symlink"
+[[ "$VRC" != 0 && "$VOUT" == *"inside the backup"* && "$VOUT" != *"Plan ID:"* ]] && ok || fail "rc=$VRC: $VOUT"
+VOUT="$(_v_rplan "~/other/leaked.env" --from "$VR/home/other/secrets/age")"; VRC=$?
+it "the plan refuses the git tree that --from points into"
+[[ "$VRC" != 0 && "$VOUT" == *"inside the backup"* && "$VOUT" != *"Plan ID:"* ]] && ok || fail "rc=$VRC: $VOUT"
 _v_rplan "~/.config/q.env" >/dev/null
 VOUT="$(HOME="$VR/home" OMABACKUP_GROUPS="$VR/g.json" OMABACKUP_STATE="$VR/home/.state" OMABACKUP_REPO="$VR/home/repo" \
     XDG_RUNTIME_DIR=/nonexistent OMABACKUP_LOG_SKIP=1 _v_reviewed_restore "$OB" secrets restore -i "$VH/ids/a.txt")"; VRC=$?
