@@ -1968,37 +1968,75 @@ _rewrite_execstart() {
     done <"$file"
 }
 
+_install_config_dir() {
+    local parent="$1" component dir="$1"
+    shift
+    for component in "$@"; do
+        dir="$dir/$component"
+        [[ ! -L "$dir" ]] || return 1
+        [[ -d "$dir" ]] || ( umask 077; mkdir -- "$dir" ) || return 1
+        _secrets_dir_private "$dir" "$parent" || return 1
+    done
+}
+
+_install_owned_file() {
+    [[ ! -L "$1" && ( ! -e "$1" || ( -f "$1" && -O "$1" ) ) ]]
+}
+
+_install_write_unit() {
+    local source="$1" dest="$2" tmp
+    tmp="$(mktemp -- "${dest%/*}/.omabackup-unit.XXXXXX")" || return 1
+    if ( _rewrite_execstart "$source" ) >"$tmp" && chmod 644 -- "$tmp" \
+        && _install_owned_file "$dest" && mv -fT -- "$tmp" "$dest"; then
+        return 0
+    fi
+    rm -f -- "$tmp"
+    return 1
+}
+
 cmd_install() {
     reject_flags install "$@"
-    local repo="${OMABACKUP_REPO:-}" u src
+    local repo="${OMABACKUP_REPO:-}" u src home_rp unit_dir env_file tmp
     [[ -n "$repo" && -d "$repo/.git" ]] \
         || die "OMABACKUP_REPO must point at the git repo that receives the backup (got: ${repo:-unset}).
   Run:  OMABACKUP_REPO=~/path/to/dotfiles omabackup install"
 
     src="$OMABACKUP_ROOT/systemd"
     [[ -d "$src" ]] || die "unit templates not found: $(_tilde "$src")"
-    mkdir -p "$UNIT_DIR" || die "cannot create $(_tilde "$UNIT_DIR")"
+    home_rp="$(realpath -e -- "$HOME")" || die "cannot resolve the home directory"
+    unit_dir="$home_rp/.config/systemd/user"
+    env_file="$home_rp/.config/omabackup/env"
+    _install_config_dir "$home_rp" .config systemd user || die "unsafe unit directory: $(_tilde "$UNIT_DIR")"
+    _install_config_dir "$home_rp" .config omabackup || die "unsafe OmaBackup configuration directory"
+    _install_owned_file "$env_file" || die "unsafe environment file: $(_tilde "$env_file")"
+
+    local -a units=(omabackup-sync.service omabackup-sync.timer omabackup-push.service omabackup-push.timer)
+    for u in "${units[@]}"; do
+        [[ -f "$src/$u" ]] || die "missing unit template: $u"
+        _install_owned_file "$unit_dir/$u" || die "unsafe existing unit: $(_tilde "$unit_dir/$u")"
+    done
 
     # ExecStart is rewritten to whichever copy of the tool is running install.
     # The templates name the installed plugin path, which is right for the
     # common case and wrong for every working copy -- and a timer wired to a
     # directory that does not exist fails in a way nobody would connect back
     # to here.
-    for u in omabackup-sync.service omabackup-sync.timer \
-             omabackup-push.service omabackup-push.timer; do
-        [[ -f "$src/$u" ]] || die "missing unit template: $u"
-        _rewrite_execstart "$src/$u" >"$UNIT_DIR/$u" || die "cannot write $(_tilde "$UNIT_DIR/$u")"
+    for u in "${units[@]}"; do
+        _install_write_unit "$src/$u" "$unit_dir/$u" || die "cannot write $(_tilde "$unit_dir/$u")"
     done
 
     # Never clobber this: the user may have added their own variables, and it
     # is the one file here that is theirs rather than ours.
-    mkdir -p "$HOME/.config/omabackup"
-    if [[ -f "$HOME/.config/omabackup/env" ]]; then
+    if [[ -f "$env_file" ]]; then
         printf '  %skept%s %s %s(already configured)%s\n' \
             "$DIM" "$NC" "$(_tilde "$HOME/.config/omabackup/env")" "$DIM" "$NC"
     else
-        printf 'OMABACKUP_REPO=%s\n' "$repo" >"$HOME/.config/omabackup/env" \
-            || die "cannot write the environment file"
+        tmp="$(mktemp -- "${env_file%/*}/.omabackup-env.XXXXXX")" || die "cannot stage the environment file"
+        if ! printf 'OMABACKUP_REPO=%s\n' "$repo" >"$tmp" || ! ln -T -- "$tmp" "$env_file"; then
+            rm -f -- "$tmp"
+            die "cannot create the environment file"
+        fi
+        rm -f -- "$tmp"
     fi
 
     "$SYSTEMCTL" --user daemon-reload || die "systemctl daemon-reload failed"

@@ -6691,3 +6691,14 @@ regression cover that already passed. Measured in round 114 with the test file
 of `6a5f923` (191 specs): `ac47c1c` fails 7, `f79a85f` fails 12, `main` fails 22
 (the 5 from #19, the 14 bypass URLs and the 3 empty authorities). Full suite on
 `e610fe1` -- **1835 passed, 0 failed**; rerun on the release tree before the tag.
+
+### Marketplace #13671 follow-up candidate (2026-12-10)
+
+Secrets restore emits a plan ID for the encrypted index and contents, the
+resolved destinations, and overwrite settings. Apply checks the full plan
+before writing and uses the staged data checked in that run. Without force,
+the final publish cannot replace an existing directory entry. Install now
+preflights the configuration directories and unit ownership, refuses links
+at unit destinations, and publishes rendered units by same-directory rename.
+This candidate starts from the published 0.5.2 commit. Review, live validation,
+and Marketplace submission remain separate steps.

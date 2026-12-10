@@ -87,6 +87,17 @@ it "running install twice is safe"
 it "and an env file the user edited is left alone"
 assert_contains "$(cat "$IH2/.config/omabackup/env" 2>/dev/null)" "my own note"
 
+IL="$(mktemp -d)"; _stub_systemctl "$IL/stub" inactive
+git init -q "$IL/repo"
+mkdir -p "$IL/.config/systemd/user"
+printf 'keep this configuration\n' >"$IL/personal.conf"
+ln -s "$IL/personal.conf" "$IL/.config/systemd/user/omabackup-push.timer"
+ILOUT="$(OMABACKUP_REPO="$IL/repo" _inst_env "$IL" "$IL/stub" bash "$OB" install)"; ILRC=$?
+it "install refuses a linked unit before writing other units or calling systemctl"
+[[ $ILRC != 0 && "$ILOUT" == *"omabackup-push.timer"* && ! -e "$IL/stub/calls.log" \
+   && ! -e "$IL/.config/systemd/user/omabackup-sync.service" \
+   && $(cat "$IL/personal.conf") == 'keep this configuration' ]] && ok || fail "rc=$ILRC: $ILOUT"
+
 # ── not being scheduled is a visible state ──────────────────────────────────
 # The whole point. A tool that is installed but that nothing runs is a backup
 # that reports coverage and saves nothing.

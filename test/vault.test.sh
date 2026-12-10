@@ -42,6 +42,15 @@ JSON
 
 _v_blob() { git -C "$1/repo" rev-parse -q --verify "HEAD:secrets/age/$2" 2>/dev/null; }
 _v_head() { head -c 22 -- "$1" 2>/dev/null | tr '\n' '|'; }
+_v_plan_id() { sed -n 's/^Plan ID: \([a-f0-9]\{64\}\)$/\1/p'; }
+
+_v_reviewed_restore() {
+    local plan token
+    plan="$("$@" 2>&1)" || { printf '%s\n' "$plan"; return 1; }
+    token="$(_v_plan_id <<<"$plan")"
+    [[ -n "$token" ]] || { printf '%s\n' "$plan"; return 1; }
+    "$@" --apply --plan-id "$token" 2>&1
+}
 
 # -- the first sync seals the secret ----------------------------------------------
 VH="$(mktemp -d)"; VM="vaultmark$RANDOM$RANDOM"
@@ -262,7 +271,36 @@ VOUT="$(_v_env "$VR" secrets restore -i "$VH/ids/b.txt")"; VRC=$?
 it "restore without --apply plans and writes nothing"
 [[ "$VRC" == 0 && "$VOUT" == *"app.env"* && ! -e "$VR/.config/app/app.env" ]] && ok || fail "rc=$VRC: $VOUT"
 
+it "a restore preview prints the plan ID needed to apply it"
+[[ "$VOUT" =~ Plan\ ID:\ ([a-f0-9]{64}) ]] && ok || fail "rc=$VRC: $VOUT"
+VR_PLAN="$(_v_plan_id <<<"$VOUT")"
+
 VOUT="$(_v_env "$VR" secrets restore -i "$VH/ids/b.txt" --apply)"; VRC=$?
+it "apply without the preview ID leaves the destination untouched"
+[[ "$VRC" != 0 && "$VOUT" == *"--plan-id"* && ! -e "$VR/.config/app/app.env" ]] && ok || fail "rc=$VRC: $VOUT"
+
+VR_CIPHER="$VR/repo/secrets/age/app.env.age"
+cp -- "$VR_CIPHER" "$VR/original.age"
+printf 'updated backup\n' | age -r "$(age-keygen -y "$VH/ids/b.txt")" >"$VR_CIPHER"
+VOUT="$(_v_env "$VR" secrets restore -i "$VH/ids/b.txt" --apply --plan-id "$VR_PLAN")"; VRC=$?
+it "apply refuses when the backup content has changed since preview"
+[[ "$VRC" != 0 && "$VOUT" == *"restore plan changed"* && ! -e "$VR/.config/app/app.env" ]] && ok || fail "rc=$VRC: $VOUT"
+mv -T -- "$VR/original.age" "$VR_CIPHER"
+
+mkdir -p "$VR/shim"
+cat >"$VR/shim/ln" <<'SH'
+#!/bin/bash
+target="${!#}"
+printf 'created during apply\n' >"$target"
+exec /usr/bin/ln "$@"
+SH
+chmod +x "$VR/shim/ln"
+VOUT="$(PATH="$VR/shim:$PATH" _v_env "$VR" secrets restore -i "$VH/ids/b.txt" --apply --plan-id "$VR_PLAN")"; VRC=$?
+it "apply without force preserves a file that appears during the final write"
+[[ "$VRC" != 0 && $(cat "$VR/.config/app/app.env") == 'created during apply' ]] && ok || fail "rc=$VRC: $VOUT"
+rm -f -- "$VR/.config/app/app.env"
+
+VOUT="$(_v_env "$VR" secrets restore -i "$VH/ids/b.txt" --apply --plan-id "$VR_PLAN")"; VRC=$?
 it "restore --apply with identity B writes the secret back to its live path"
 [[ "$VRC" == 0 && "$(cat "$VR/.config/app/app.env" 2>/dev/null)" == "TOKEN=$VM-again" ]] && ok || fail "rc=$VRC: $VOUT"
 
@@ -277,7 +315,7 @@ VOUT="$(_v_env "$VR" secrets restore -i "$VH/ids/b.txt" --apply)"; VRC=$?
 it "restore refuses to overwrite a live file that differs"
 [[ "$VRC" != 0 && "$(cat "$VR/.config/app/app.env")" == "TOKEN=local-edit" ]] && ok || fail "rc=$VRC: $VOUT"
 
-VOUT="$(_v_env "$VR" secrets restore -i "$VH/ids/b.txt" --apply --force)"; VRC=$?
+VOUT="$(_v_reviewed_restore _v_env "$VR" secrets restore -i "$VH/ids/b.txt" --force)"; VRC=$?
 it "and overwrites it with --force"
 [[ "$VRC" == 0 && "$(cat "$VR/.config/app/app.env")" == "TOKEN=$VM-again" ]] && ok || fail "rc=$VRC: $VOUT"
 
@@ -342,7 +380,7 @@ printf 'forged\n' | age -r "$VFA" -o "$VF2/repo/secrets/age/f.age"
 printf '{"schemaVersion":1,"files":[{"name":"f","live":"~/f.txt","mode":"666"}]}' \
     | age -r "$VFA" -o "$VF2/repo/secrets/age/_index.age"
 HOME="$VF2/home" OMABACKUP_GROUPS="$VF2/g.json" OMABACKUP_STATE="$VF2/home/.state" OMABACKUP_REPO="$VF2/repo" \
-    XDG_RUNTIME_DIR=/nonexistent OMABACKUP_LOG_SKIP=1 "$OB" secrets restore -i "$VH/ids/a.txt" --apply >/dev/null 2>&1
+    XDG_RUNTIME_DIR=/nonexistent OMABACKUP_LOG_SKIP=1 _v_reviewed_restore "$OB" secrets restore -i "$VH/ids/a.txt" >/dev/null 2>&1
 it "a mode from the index never opens a restored secret to group or others"
 assert_eq "$(stat -c %a "$VF2/home/f.txt" 2>/dev/null)" "600"
 
@@ -449,7 +487,7 @@ printf 'forged\n' | age -r "$VFA" -o "$VS2/repo/secrets/age/t.age"
 printf '{"schemaVersion":1,"files":[{"name":"t","live":"~/t.txt","mode":"600"}]}' \
     | age -r "$VFA" -o "$VS2/repo/secrets/age/_index.age"
 HOME="$VS2/home" OMABACKUP_GROUPS="$VS2/g.json" OMABACKUP_STATE="$VS2/home/.state" OMABACKUP_REPO="$VS2/repo" \
-    XDG_RUNTIME_DIR=/nonexistent OMABACKUP_LOG_SKIP=1 "$OB" secrets restore -i "$VH/ids/a.txt" --apply >/dev/null 2>&1
+    XDG_RUNTIME_DIR=/nonexistent OMABACKUP_LOG_SKIP=1 _v_reviewed_restore "$OB" secrets restore -i "$VH/ids/a.txt" >/dev/null 2>&1
 it "restore never writes through a planted temporary symlink"
 [[ "$(cat "$VS2/victim")" == victim && "$(stat -c %a "$VS2/victim")" == 644 \
     && -f "$VS2/home/t.txt" && ! -L "$VS2/home/t.txt" ]] && ok || fail "victim=$(cat "$VS2/victim") t=$(ls -l "$VS2/home/t.txt" 2>&1)"
@@ -693,7 +731,7 @@ _v_restore_fixture() {  # _v_restore_fixture <dir> <home>
 }
 _v_restore() {  # _v_restore <dir> <home>
     HOME="$2" OMABACKUP_GROUPS="$1/g.json" OMABACKUP_STATE="$2/.state" OMABACKUP_REPO="$1/repo" \
-        XDG_RUNTIME_DIR=/nonexistent OMABACKUP_LOG_SKIP=1 "$OB" secrets restore -i "$VH/ids/a.txt" --apply 2>&1
+        XDG_RUNTIME_DIR=/nonexistent OMABACKUP_LOG_SKIP=1 _v_reviewed_restore "$OB" secrets restore -i "$VH/ids/a.txt" 2>&1
 }
 VA="$(mktemp -d)"; mkdir -p "$VA/open"; chmod 777 "$VA/open"; _v_restore_fixture "$VA" "$VA/open/home"
 VOUT="$(_v_restore "$VA" "$VA/open/home")"; VRC=$?
@@ -919,7 +957,9 @@ it "and so is the backup repo reached through a symlink"
 VOUT="$(_v_rplan "~/other/leaked.env" --apply --from "$VR/home/other/secrets/age")"; VRC=$?
 it "and so is the git tree that --from points into"
 [[ "$VRC" != 0 && ! -e "$VR/home/other/leaked.env" ]] && ok || fail "rc=$VRC: $VOUT"
-VOUT="$(_v_rplan "~/.config/q.env" --apply)"; VRC=$?
+_v_rplan "~/.config/q.env" >/dev/null
+VOUT="$(HOME="$VR/home" OMABACKUP_GROUPS="$VR/g.json" OMABACKUP_STATE="$VR/home/.state" OMABACKUP_REPO="$VR/home/repo" \
+    XDG_RUNTIME_DIR=/nonexistent OMABACKUP_LOG_SKIP=1 _v_reviewed_restore "$OB" secrets restore -i "$VH/ids/a.txt")"; VRC=$?
 it "a private destination outside the backup still restores"
 [[ "$VRC" == 0 && "$(cat "$VR/home/.config/q.env" 2>/dev/null)" == "TOKEN=leak" ]] && ok || fail "rc=$VRC: $VOUT"
 
