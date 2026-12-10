@@ -780,7 +780,7 @@ _secrets_restore_write() {
             ln -T -- "$tmp" "$target" 2>/dev/null && rc=0
         fi
     fi
-    rm -f -- "$tmp"
+    rm -f -- "$tmp" || return 1
     _SECRETS_RESTORE_TMP=""
     return "$rc"
 }
@@ -793,7 +793,7 @@ _secrets_restore() {
     _secrets_load_identity "$_SA_IDENTITY"
     _secrets_open_index restore
     local name live mode e dir target display_target refused=0 t home_rp dir_rp hit cipher plain digest plan_id rows i
-    local -a pending_names=() pending_live=() pending_modes=() pending_targets=() pending_plain=()
+    local -a pending_names=() pending_live=() pending_modes=() pending_targets=() pending_cipher=()
     local -A seen_targets=()
     home_rp="$(realpath -e -- "$HOME" 2>/dev/null)" || die "could not resolve the home directory"
     digest="$(sha256sum <"$_SECRETS_TMPDIR/_index.age")" || die "could not fingerprint the encrypted restore index"
@@ -883,9 +883,9 @@ _secrets_restore() {
                 >>"$_SECRETS_TMPDIR/plan" || die "could not record the restore plan"
             if (( _SA_APPLY )); then
                 t="$_SECRETS_TMPDIR/pending.${#pending_targets[@]}"
-                mv -T -- "$plain" "$t" || die "could not stage the approved restore data"
+                mv -T -- "$cipher" "$t" || die "could not stage the encrypted restore data"
                 pending_names+=("$name"); pending_live+=("$live"); pending_modes+=("$mode")
-                pending_targets+=("$target"); pending_plain+=("$t")
+                pending_targets+=("$target"); pending_cipher+=("$t")
             else
                 printf '  %s→%s %s would be written to %s (mode %s)' "$CYAN" "$NC" "$name" "$live" "$mode"
                 display_target="$home_rp/${live#"~/"}"
@@ -909,16 +909,18 @@ _secrets_restore() {
     [[ "$_SA_PLAN_ID" == "$plan_id" ]] || die "the restore plan changed; preview it again before applying"
     for i in "${!pending_targets[@]}"; do
         e="${pending_targets[i]}"; dir="${e%/*}"
-        if ( umask 077; mkdir -p -- "$dir" ) \
+        if _secrets_decrypt "${pending_cipher[i]}" "$plain" \
+            && ( umask 077; mkdir -p -- "$dir" ) \
             && [[ "$(realpath -e -- "$dir" 2>/dev/null)" == "$dir" ]] \
             && _secrets_dir_private "$dir" "$home_rp" \
             && hit="$(_secrets_path_collected "$e")" && [[ -z "$hit" ]] \
-            && _secrets_restore_write "$e" "${pending_modes[i]}" "${pending_plain[i]}"; then
+            && _secrets_restore_write "$e" "${pending_modes[i]}" "$plain"; then
             printf '  %s✓%s %s -> %s\n' "$GREEN" "$NC" "${pending_names[i]}" "${pending_live[i]}"
         else
             printf '  %s✗%s %s could not be written to %s\n' "$RED" "$NC" "${pending_names[i]}" "${pending_live[i]}"
             refused=1
         fi
+        rm -f -- "$plain" || die "could not remove the restore's temporary file"
     done
     _secrets_tmp_clean
     (( refused == 0 )) || die "restore incomplete: see the lines marked ✗"

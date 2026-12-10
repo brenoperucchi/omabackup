@@ -287,6 +287,16 @@ it "apply refuses when the backup content has changed since preview"
 [[ "$VRC" != 0 && "$VOUT" == *"restore plan changed"* && ! -e "$VR/.config/app/app.env" ]] && ok || fail "rc=$VRC: $VOUT"
 mv -T -- "$VR/original.age" "$VR_CIPHER"
 
+VR_INDEX="$VR/repo/secrets/age/_index.age"
+cp -- "$VR_INDEX" "$VR/original-index.age"
+printf '%s\n' '{"schemaVersion":1,"files":[{"name":"app.env","live":"~/.config/app/new.env"}]}' \
+    | age -r "$(age-keygen -y "$VH/ids/b.txt")" >"$VR_INDEX"
+VOUT="$(_v_env "$VR" secrets restore -i "$VH/ids/b.txt" --apply --plan-id "$VR_PLAN")"; VRC=$?
+it "apply refuses when the index names a different destination from the preview"
+[[ "$VRC" != 0 && "$VOUT" == *"restore plan changed"* \
+   && ! -e "$VR/.config/app/app.env" && ! -e "$VR/.config/app/new.env" ]] && ok || fail "rc=$VRC: $VOUT"
+mv -T -- "$VR/original-index.age" "$VR_INDEX"
+
 mkdir -p "$VR/shim"
 cat >"$VR/shim/ln" <<'SH'
 #!/bin/bash
