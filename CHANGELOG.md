@@ -7,6 +7,34 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 loosely while it is pre-1.0: patch releases may still change behaviour when the
 change closes a security hole, and such changes are always called out here.
 
+## [0.5.3]
+
+OmaBackup 0.5.3 ties secrets restore to the preview you approved, protects user configuration during timer installation, and accepts the post-quantum recipients that age 1.4 generates by default.
+
+### Before you upgrade
+
+If you script `omabackup secrets restore`, run it once without `--apply` to get a plan ID. Apply it with the same options plus `--apply --plan-id <id>`. To replace an existing file, include `--force` in both commands. Run the preview again if the plan changes.
+
+### Restore and scheduling
+
+- Apply checks the encrypted backup and resolved destinations against the preview. If a file appears where the plan was going to create one, restore preserves it, even when the same plan uses `--force` to replace another file.
+- `omabackup install` refuses existing unit files that are symbolic links or belong to another user. It writes each generated unit to a temporary file before replacing the destination.
+
+### age compatibility
+
+- `omabackup secrets accept` accepts both classic X25519 recipients and the post-quantum recipients supported by age 1.3 and later. Keep all recipients in the same key family.
+- Each encrypted entry and the encrypted index may be up to 32 MiB, including the recipient header. The plaintext limit remains 1 MiB per file.
+
+### Testing
+
+All 1,858 tests passed on the release candidate. The vault suite passed with age 1.3.2 and 1.4. In a disposable Omarchy VM, the install and vault suites passed and systemd reported both user timers active.
+
+### Credits
+
+- [Corey Tyhurst](https://github.com/coreytyhurst) implemented post-quantum recipient support in [PR #21](https://github.com/brenoperucchi/omabackup/pull/21).
+- [HANCORE-linux](https://github.com/HANCORE-linux) reported the restore and scheduling issues in the [Marketplace review](https://github.com/omacom/omarchy-plugin-marketplace/issues/13671#issuecomment-7440463603).
+- [Breno Perucchi](https://github.com/brenoperucchi) implemented the restore and install fixes, added regression tests, and integrated the age compatibility changes. [Changes in 0.5.3](https://github.com/brenoperucchi/omabackup/compare/v0.5.2...v0.5.3)
+
 ## [0.5.2] — 2026-11-26
 
 The check that runs before `push` now reads the host git actually connects to,
