@@ -1002,6 +1002,28 @@ for VDOC in '{"schemaVersion":1,"files":[]}' '{"schemaVersion":2,"files":[]}'; d
         && ok || fail "rc=$VRC: $VOUT"
 done
 
+mkdir -p "$VB/limited"
+cat >"$VB/limited/head" <<'SH'
+#!/bin/bash
+if [[ "${!#}" == "$OMABACKUP_REPO/secrets/age/_index.age" ]]; then
+    : >"$HOME/read-index-without-timeout"
+fi
+exec /usr/bin/head "$@"
+SH
+cat >"$VB/limited/timeout" <<'SH'
+#!/bin/bash
+if [[ "$*" == *' head -c '* && "${!#}" == "$OMABACKUP_REPO/secrets/age/_index.age" ]]; then
+    exit 124
+fi
+exec /usr/bin/timeout "$@"
+SH
+chmod +x "$VB/limited/head" "$VB/limited/timeout"
+_v_index "$VB" '{"schemaVersion":1,"files":[]}'
+VOUT="$(_v_plan "$VB" "$VB/home" PATH="$VB/limited:$PATH")"; VRC=$?
+it "restore puts the index source under its deadline before checking the header"
+[[ "$VRC" != 0 && "$VOUT" == *"could not read the encrypted restore index"* \
+   && ! -e "$VB/home/read-index-without-timeout" ]] && ok || fail "rc=$VRC: $VOUT"
+
 mkdir -p "$VB/slow"; printf '#!/bin/bash\nexec sleep 20\n' >"$VB/slow/age"; chmod +x "$VB/slow/age"
 _v_index "$VB" '{"schemaVersion":1,"files":[]}'
 VT0=$SECONDS
