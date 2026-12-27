@@ -734,6 +734,34 @@ it "push stops before probing or sending when Git cannot read the fetch URL"
     && "$TR_READ_OUT" == *"could not read the fetch and push URLs"* ]] && ok \
     || fail "rc=$TR_READ_RC pushed=$(_pushed "$TR_READ") out: $TR_READ_OUT"
 
+# The same read, failing on the push URLs instead: an accepted host whose
+# pushurl Git cannot read is not still trusted on the strength of the fetch URL.
+TR_PREAD="$(mktemp -d)"; _gate_fixture "$TR_PREAD" 'ssh://nas.lan/backup.git' 404
+_gate_accept "$TR_PREAD" >/dev/null
+sed -i '2i\if [[ "$*" == *"remote get-url --push --all origin" ]]; then exit 1; fi' "$TR_PREAD/fake-bin/git"
+TR_PREAD_OUT="$(_gate_push "$TR_PREAD" github)"; TR_PREAD_RC=$?
+it "an accepted origin is not pushed to when Git cannot read its push URLs"
+[[ $TR_PREAD_RC -ne 0 && ! -e "$TR_PREAD/git.pushes" \
+    && "$TR_PREAD_OUT" == *"could not read the fetch and push URLs"* ]] && ok \
+    || fail "rc=$TR_PREAD_RC pushed=$(_pushed "$TR_PREAD") out: $TR_PREAD_OUT"
+
+# remote accept reads through the same helper: an origin it cannot read is
+# refused, and no record is written that a later readable origin could match.
+TR_AREAD="$(mktemp -d)"; _gate_fixture "$TR_AREAD" 'ssh://nas.lan/backup.git' 404
+sed -i '2i\if [[ "$*" == *" remote get-url origin" ]]; then exit 1; fi' "$TR_AREAD/fake-bin/git"
+TR_AREAD_OUT="$(PATH="$TR_AREAD/fake-bin:$PATH" _gate_accept "$TR_AREAD" 2>&1)"; TR_AREAD_RC=$?
+it "remote accept refuses an origin whose URLs Git cannot read, and records nothing"
+[[ $TR_AREAD_RC -ne 0 && "$TR_AREAD_OUT" == *"could not be read"* \
+    && ! -s "$TR_AREAD/.state/push-trust.json" ]] && ok \
+    || fail "rc=$TR_AREAD_RC out: $TR_AREAD_OUT"
+
+# Control: a repository with no origin at all is still "none", not unreadable.
+TR_NONE="$(mktemp -d)"; _gate_fixture "$TR_NONE" 'https://github.com/user/dotfiles.git' 404
+git -C "$TR_NONE/repo" remote remove origin
+it "status still reports none, not unreadable, for a repository with no origin"
+assert_eq "$(PATH="$TR_NONE/fake-bin:$PATH" _dest_env "$TR_NONE" "$TR_NONE/repo" status --json \
+    | jq -r '.config.github.trust.state')" "none"
+
 TR1="$(mktemp -d)"; _gate_fixture "$TR1" 'ssh://nas.lan/backup.git' 404
 TR1_OUT="$(_gate_push "$TR1" github)"; TR1_RC=$?
 
