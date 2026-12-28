@@ -6745,3 +6745,25 @@ on the bounded private copy and requires one top-level JSON value. The install
 renderer now processes a final directive without a terminating newline. A
 restore spec changes the source between the two reads in apply and checks
 that the final digest comparison preserves the destination.
+
+### README: restoring on a new machine (2026-12-28)
+
+Contributed by Corey Tyhurst. Documentation only.
+
+**The gap.** The README had no restore walkthrough. A reinstall is where
+people need one, and it has a trap: `install` enables the timers, the sync
+unit runs `sync --commit`, and on a fresh machine pointed at the backup
+repository the first sync commits the new defaults over the backup before
+anything is restored.
+
+**The change.** README section "Restoring on a new machine": install the
+plugin without the timers, find a bundle (a `dir` destination, or `bundle`
+from a clone of a `github` backup), preview, apply, the secrets group, then
+`install`. A subsection explains quarantine outside the restore range and
+the forward case inside it (DESIGN.md sections 12.2 and 12.3).
+
+**Evidence.** Checked against the code and a container end-to-end cycle
+whose restore output matches the text. `help` 6 passed, 0 failed; `panel` 75
+passed, 1 failed (no display fonts). Not run on a live Omarchy session.
+
+No version bump and no `CHANGELOG.md` entry: left to the release commit.
