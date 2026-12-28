@@ -2815,6 +2815,31 @@ cmd_restore_tui() {
     done
 }
 
+# _restore_apply_hint <artifact> <into>
+# The command a preview tells you to run next. It used to be rebuilt from the
+# artifact alone, so a preview narrowed with --groups or pointed elsewhere
+# with --into suggested a command that dropped both: found in a usability run
+# where a tester previewed `--groups terminal,editor`, and the suggested line,
+# pasted as printed, would have restored every group, Hyprland included, into
+# the real home. It also printed the path unquoted, so a bundle on a mount
+# with a space in its name split into two arguments. Every flag the preview
+# ran with is carried, and each argument is quoted for the shell; only a path
+# under $HOME that needs no quoting is shortened to ~/ (a quoted ~ would not
+# expand when pasted).
+_restore_apply_hint() {
+    local artifact="$1" into="$2" arg q out="omabackup restore"
+    local -a args=()
+    [[ -n "${ONLY:-}" ]] && args+=(--groups "$ONLY")
+    [[ -n "$into" ]] && args+=(--into "$into")
+    args+=("$artifact" --apply)
+    for arg in "${args[@]}"; do
+        q="$(printf '%q' "$arg")"
+        if [[ "$q" == "$arg" && "$arg" == "$HOME"/* ]]; then q="$(_tilde "$arg")"; fi
+        out+=" $q"
+    done
+    printf '%s' "$out"
+}
+
 cmd_restore() {
     local artifact="" apply=0 into="" journal_artifact=""
     while (( $# )); do
@@ -3278,8 +3303,8 @@ cmd_restore() {
                             fi ;;
             esac
         done <<<"$rows"
-        printf '\n  nothing was written. %somabackup restore %s --apply%s to do it\n' \
-            "$CYAN" "$(_tilde "$artifact")" "$NC"
+        printf '\n  nothing was written. %s%s%s to do it\n' \
+            "$CYAN" "$(_restore_apply_hint "$artifact" "$into")" "$NC"
         rm -rf "$x"
         # rmdir, not rm -rf: only removes it if it is still exactly empty,
         # i.e. nothing else raced to use it since this call created it a few
