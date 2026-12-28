@@ -212,6 +212,72 @@ in `status --json`, and your other destinations still get their bundle. Only
 this GitHub check needs `curl`, which every Arch install already has; a
 `dir` destination never asks for it.
 
+## Restoring on a new machine
+
+A restore reads one `.tar.zst` bundle. It carries the history, the files and
+its own manifest, so it needs nothing else: no network and no GitHub login.
+
+**1. Install the plugin, but do not run `install` yet.** `install` turns on
+the timers, and the sync timer runs `sync --commit`. On a fresh machine that
+would collect the new defaults and commit them over your backup, and the push
+timer would send them on within the hour. Restore first, then point
+`OMABACKUP_REPO` at your backup and run `install`.
+
+```bash
+omarchy plugin add https://github.com/brenoperucchi/omabackup --enable
+alias omabackup=~/.config/omarchy/plugins/brenoperucchi.omabackup/bin/omabackup
+```
+
+**2. Find a bundle.** A `dir` destination holds them as
+`omabackup-<host>-<date>-<time>-<commit>.tar.zst`; take the newest one from
+that folder (a USB disk, a NAS mount). If your only destination is `github`,
+clone the repository and build one from it. `bundle` prints the path of the
+bundle it built:
+
+```bash
+git clone <your backup repository> ~/backup
+OMABACKUP_REPO=~/backup omabackup bundle
+```
+
+**3. Preview.** Without `--apply`, nothing is written:
+
+```bash
+omabackup restore ~/path/to/omabackup-<host>-<date>-<time>-<commit>.tar.zst
+```
+
+The preview says how this machine compares with the one the backup came from,
+and for each group how many files it would write, hold back or only report.
+Run `omabackup restore` with no file in a terminal for the same thing as a
+menu; it lists the bundles in your `dir` destinations once `omabackup config`
+knows where they are, and offers a preview folder
+(`~/.local/state/omabackup/restore-preview`) as the default target. To try one
+group first, add `--groups terminal,editor`. `--into <folder>` writes
+somewhere other than your home.
+
+**4. Apply.** Add `--apply` to the same command. Every file it replaces is
+kept under `~/.local/state/omabackup/restore/<time>/replaced`, and the
+output says where. Generated lists (installed packages, enabled systemd units)
+are not installed for you: the preview names them so you can act on them.
+
+**5. Secrets, if you use them.** The `secrets` group is encrypted and restored
+on its own, with your identity, as [Secrets](#secrets) describes.
+
+**6. Turn the schedule back on** with `install`, as in [Install](#install).
+
+### When the Omarchy version differs
+
+The Hyprland config, the shell settings, plugins and Omarchy's own state are
+tied to the Omarchy version (`coupled: true` in the manifest). Every bundle
+records the versions it can restore those onto, taken from the plugin that
+built it (`omabackup status` shows this plugin's range as `restore range`).
+On a machine outside that range, the restore applies the other groups and
+holds the coupled ones in
+`~/.local/state/omabackup/restore/<time>/quarantine` instead of writing them,
+because a config written for one version can break the next one (Omarchy 3 to
+4 moved Hyprland from `.conf` to `.lua`). Inside the range, a machine that has
+moved further than the backup gets the coupled groups but not the old
+migration markers, so Omarchy's own migrations still run.
+
 ## Design
 
 [`docs/PLAN.md`](docs/PLAN.md) is the living status: where things stand, what's
