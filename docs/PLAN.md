@@ -5546,6 +5546,22 @@ lists staged) predates this change and stays open. `collect` 72/0.
 
 No version bump and no `CHANGELOG.md` entry: left to the release commit.
 
+Follow-up review: `push` and `remote accept` require a complete read of
+origin's fetch and push URLs. The push trust and GitHub visibility checks use
+the same URLs for each decision. `status` reports an origin it cannot read as
+unreadable. Git still resolves `origin` when the transport starts. Local
+paths, including mounted filesystems, keep the same policy as `dir`.
+
+Review rounds `omabackup-124` and `125` (2026-12-30): the host was lowercased
+and its root dot dropped before the trust comparison, so an accept for `nas`
+also covered `NAS` and `nas.`, which SSH can send elsewhere. The record now
+keeps the host as written and only GitHub detection ignores both. An alias with
+`_` can be accepted. Full suite **1952 passed, 0 failed**. Open for the next
+change: backoff after accept, the unreadable-record message, a token in a query
+string, `LC_ALL` in `dest_github_slug`, and a release note that a non-GitHub
+origin needs `remote accept`. Also open, same as on `main`: an SSH alias for
+`github.com.` is judged by the public GitHub repository of the same name.
+
 Follow-up review: age 1.3 supports post-quantum keys through `age-keygen -pq`,
 and 1.4 generates them by default. The vault suite exercises classic keys on
 older versions and adds the hybrid cases when `age-keygen` supports them.
@@ -6695,6 +6711,34 @@ regression cover that already passed. Measured in round 114 with the test file
 of `6a5f923` (191 specs): `ac47c1c` fails 7, `f79a85f` fails 12, `main` fails 22
 (the 5 from #19, the 14 bypass URLs and the 3 empty authorities). Full suite on
 `e610fe1` -- **1835 passed, 0 failed**; rerun on the release tree before the tag.
+
+### Push refuses a host that is not GitHub until it is accepted (2026-12-06)
+
+Contributed by Corey Tyhurst. T89 Phase 1, item 2, as decided in #15.
+
+**The gap.** The privacy gate skipped every push URL that was not GitHub, so a
+NAS over SSH, a self-hosted forge or a lookalike host got every commit unasked.
+
+**The change.** Origin naming a non-GitHub host is refused until `omabackup
+remote accept` records its normalized fetch URL and complete pushurl set in
+`push-trust.json` (state dir, 0600, `kind` per entry). Any change needs a new
+accept. `dest_github_slug` and the new `dest_remote_normal` share one URL
+split. A URL that cannot be read is gated. Local paths are not gated, the same
+trust as a `dir` destination. `status --json` (`config.github.trust`) and
+`verify` (group `remote`, never a failure) show the record by host only. An
+IPv6 literal host is read to its closing bracket, so `git@[::1]:o/r` can be
+accepted; #19's IPv6 and bracket-path controls now accept before they push.
+
+**Specs.** 37 new `it` blocks. On `main`'s `bin` and `lib`, `destinations` --
+**212 passed, 67 failed**. On this branch **279 passed, 0 failed**. Full suite
+in a network-less Arch container -- **1866 passed, 47 failed**, against
+`main`'s **1786 passed, 49 failed** at `19e7280`, same image. No new failing
+name; the Escape TUI spec failed on `main` and passed here (timing). The rest
+are no QEMU, no fonts, and 45 `vault` specs that age 1.4.0's default
+post-quantum `age1pq1` recipients break on `main` too. Not run on a live
+Omarchy session.
+
+No version bump and no `CHANGELOG.md` entry: left to the release commit.
 
 ### Marketplace #13671 follow-up candidate (2026-12-10)
 

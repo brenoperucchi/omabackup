@@ -141,9 +141,25 @@ where backup BYTES travel, and they still travel over git and the filesystem
 only. The probe sends nothing and stores nothing remotely; it is a refusal
 gate, not a transport. It is also deliberately not `gh api`: an authenticated
 request answers `200` for the owner's own private repository, which would
-invert the gate. Scope, for now: only GitHub push URLs are checked, because
-GitHub is the only host this can be asked of. Refusing every other host by
-default needs an explicit trust record beside it, and is separate work.
+invert the gate. Only GitHub can be asked, so only GitHub URLs are probed.
+
+**Every other host is refused until the user accepts it** (issue #15). An
+origin that names a host other than GitHub, `ssh://nas.lan/dotfiles.git` or
+a lookalike such as `github.com.attacker.net`, is not pushed to until
+`omabackup remote accept` has recorded it in
+`~/.local/state/omabackup/push-trust.json` (0600, written only by that verb,
+beside the accepted age recipients). The entry names the exact normalized
+fetch URL and the complete pushurl set, with userinfo dropped and the path
+kept as written; change either and push refuses again until it is accepted
+again. A URL the gate cannot read plainly (`ext::`, a percent sign in the
+host) cannot be accepted either. The record means "the user chose this
+remote", never "this remote is private", and `verify` and `status --json`
+show it in those words, by host only. GitHub URLs in an accepted set are still
+probed on every push. Each entry has a `kind` (`unsupported-host` today) so
+pinning a GitHub remote can share the file later. A local path
+(`/mnt/nas/dotfiles.git`, `file://...`) is not gated: it names no host and is
+the same trust as a `dir` destination, which is written with no record. An
+sshfs or NFS mount is a local path too; that is the known ceiling.
 
 A removable drive is not a separate destination type — it is a `dir`
 destination whose `path` happens to be a mount point, triggered by udev instead
