@@ -87,6 +87,30 @@ it "running install twice is safe"
 it "and an env file the user edited is left alone"
 assert_contains "$(cat "$IH2/.config/omabackup/env" 2>/dev/null)" "my own note"
 
+IL="$(mktemp -d)"; _stub_systemctl "$IL/stub" inactive
+git init -q "$IL/repo"
+mkdir -p "$IL/.config/systemd/user"
+printf 'keep this configuration\n' >"$IL/personal.conf"
+ln -s "$IL/personal.conf" "$IL/.config/systemd/user/omabackup-push.timer"
+ILOUT="$(OMABACKUP_REPO="$IL/repo" _inst_env "$IL" "$IL/stub" bash "$OB" install)"; ILRC=$?
+it "install refuses a linked unit before writing other units or calling systemctl"
+[[ $ILRC != 0 && "$ILOUT" == *"omabackup-push.timer"* && ! -e "$IL/stub/calls.log" \
+   && ! -e "$IL/.config/systemd/user/omabackup-sync.service" \
+   && $(cat "$IL/personal.conf") == 'keep this configuration' ]] && ok || fail "rc=$ILRC: $ILOUT"
+
+IE="$(mktemp -d)"; _stub_systemctl "$IE/stub" inactive
+git init -q "$IE/repo"
+mkdir -p "$IE/tool" "$IE/.config/systemd/user"
+cp -r bin lib systemd groups.default.json secrets.deny.json "$IE/tool/"
+printf 'existing unit\n' >"$IE/.config/systemd/user/omabackup-sync.service"
+: >"$IE/tool/systemd/omabackup-push.timer"
+IEOUT="$(HOME="$IE" OMABACKUP_ROOT="$IE/tool" OMABACKUP_GROUPS="$IE/tool/groups.default.json" \
+    OMABACKUP_STATE="$IE/.state" OMABACKUP_SYSTEMCTL="$IE/stub/systemctl" OMABACKUP_REPO="$IE/repo" \
+    XDG_RUNTIME_DIR=/nonexistent bash "$IE/tool/bin/omabackup" install 2>&1)"; IERC=$?
+it "install with an empty unit template leaves the existing units untouched"
+[[ $IERC != 0 && "$IEOUT" == *"omabackup-push.timer"* && ! -e "$IE/stub/calls.log" \
+   && $(cat "$IE/.config/systemd/user/omabackup-sync.service") == 'existing unit' ]] && ok || fail "rc=$IERC: $IEOUT"
+
 # ── not being scheduled is a visible state ──────────────────────────────────
 # The whole point. A tool that is installed but that nothing runs is a backup
 # that reports coverage and saves nothing.
@@ -212,3 +236,11 @@ it "and systemd accepts whatever it did write"
 SDOUT="$(XDG_RUNTIME_DIR="$TH/runtime" systemd-analyze --user verify "$TH/.config/systemd/user/omabackup-sync.service" 2>&1 \
          | grep -v 'not found' || true)"
 assert_eq "$SDOUT" ""
+
+printf '[Service]\nType=oneshot\nExecStart=%%h/x/bin/omabackup sync' >"$TROOT/systemd/omabackup-sync.service"
+TNL_OUT="$(HOME="$TH" OMABACKUP_ROOT="$TROOT" OMABACKUP_GROUPS="$TROOT/groups.default.json" \
+    OMABACKUP_STATE="$TH/.state" OMABACKUP_SYSTEMCTL="$TS/systemctl" OMABACKUP_REPO="$TR" \
+    XDG_RUNTIME_DIR=/nonexistent bash "$TROOT/bin/omabackup" install 2>&1)"; TNL_RC=$?
+it "install preserves the final ExecStart even without a trailing newline"
+[[ $TNL_RC == 0 ]] && grep -Fxq "ExecStart=$TROOT/bin/omabackup sync" "$TH/.config/systemd/user/omabackup-sync.service" \
+    && ok || fail "rc=$TNL_RC: $TNL_OUT"

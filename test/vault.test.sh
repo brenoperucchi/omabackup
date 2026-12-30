@@ -42,6 +42,15 @@ JSON
 
 _v_blob() { git -C "$1/repo" rev-parse -q --verify "HEAD:secrets/age/$2" 2>/dev/null; }
 _v_head() { head -c 22 -- "$1" 2>/dev/null | tr '\n' '|'; }
+_v_plan_id() { sed -n 's/^Plan ID: \([a-f0-9]\{64\}\)$/\1/p'; }
+
+_v_reviewed_restore() {
+    local plan token
+    plan="$("$@" 2>&1)" || { printf '%s\n' "$plan"; return 1; }
+    token="$(_v_plan_id <<<"$plan")"
+    [[ -n "$token" ]] || { printf '%s\n' "$plan"; return 1; }
+    "$@" --apply --plan-id "$token" 2>&1
+}
 
 # -- the first sync seals the secret ----------------------------------------------
 VH="$(mktemp -d)"; VM="vaultmark$RANDOM$RANDOM"
@@ -262,7 +271,78 @@ VOUT="$(_v_env "$VR" secrets restore -i "$VH/ids/b.txt")"; VRC=$?
 it "restore without --apply plans and writes nothing"
 [[ "$VRC" == 0 && "$VOUT" == *"app.env"* && ! -e "$VR/.config/app/app.env" ]] && ok || fail "rc=$VRC: $VOUT"
 
+it "a restore preview prints the plan ID needed to apply it"
+[[ "$VOUT" =~ Plan\ ID:\ ([a-f0-9]{64}) ]] && ok || fail "rc=$VRC: $VOUT"
+VR_PLAN="$(_v_plan_id <<<"$VOUT")"
+
 VOUT="$(_v_env "$VR" secrets restore -i "$VH/ids/b.txt" --apply)"; VRC=$?
+it "apply without the preview ID leaves the destination untouched"
+[[ "$VRC" != 0 && "$VOUT" == *"--plan-id"* && ! -e "$VR/.config/app/app.env" ]] && ok || fail "rc=$VRC: $VOUT"
+
+VR_CIPHER="$VR/repo/secrets/age/app.env.age"
+cp -- "$VR_CIPHER" "$VR/original.age"
+printf 'updated backup\n' | age -r "$(age-keygen -y "$VH/ids/b.txt")" >"$VR_CIPHER"
+VOUT="$(_v_env "$VR" secrets restore -i "$VH/ids/b.txt" --apply --plan-id "$VR_PLAN")"; VRC=$?
+it "apply refuses when the backup content has changed since preview"
+[[ "$VRC" != 0 && "$VOUT" == *"restore plan changed"* && ! -e "$VR/.config/app/app.env" ]] && ok || fail "rc=$VRC: $VOUT"
+mv -T -- "$VR/original.age" "$VR_CIPHER"
+
+VR_INDEX="$VR/repo/secrets/age/_index.age"
+cp -- "$VR_INDEX" "$VR/original-index.age"
+printf '%s\n' '{"schemaVersion":1,"files":[{"name":"app.env","live":"~/.config/app/new.env"}]}' \
+    | age -r "$(age-keygen -y "$VH/ids/b.txt")" >"$VR_INDEX"
+VOUT="$(_v_env "$VR" secrets restore -i "$VH/ids/b.txt" --apply --plan-id "$VR_PLAN")"; VRC=$?
+it "apply refuses when the index names a different destination from the preview"
+[[ "$VRC" != 0 && "$VOUT" == *"restore plan changed"* \
+   && ! -e "$VR/.config/app/app.env" && ! -e "$VR/.config/app/new.env" ]] && ok || fail "rc=$VRC: $VOUT"
+mv -T -- "$VR/original-index.age" "$VR_INDEX"
+
+mkdir -p "$VR/refresh"
+printf 'updated backup\n' | age -r "$(age-keygen -y "$VH/ids/b.txt")" >"$VR/refresh/updated.age"
+cat >"$VR/refresh/head" <<'SH'
+#!/bin/bash
+if [[ "${!#}" == "$HOME/repo/secrets/age/app.env.age" ]]; then
+    if [[ -e "$HOME/refresh/read-once" ]]; then
+        : >"$HOME/refresh/read-twice"
+        exec /usr/bin/head -c "$2" -- "$HOME/refresh/updated.age"
+    fi
+    : >"$HOME/refresh/read-once"
+fi
+exec /usr/bin/head "$@"
+SH
+chmod +x "$VR/refresh/head"
+VOUT="$(PATH="$VR/refresh:$PATH" _v_env "$VR" secrets restore -i "$VH/ids/b.txt" --apply --plan-id "$VR_PLAN")"; VRC=$?
+it "apply checks the same ciphertext again before publishing the file"
+[[ "$VRC" != 0 && "$VOUT" == *"could not be written"* && -e "$VR/refresh/read-twice" \
+   && ! -e "$VR/.config/app/app.env" ]] && ok || fail "rc=$VRC: $VOUT"
+
+mkdir -p "$VR/shim"
+cat >"$VR/shim/ln" <<'SH'
+#!/bin/bash
+target="${!#}"
+printf 'created during apply\n' >"$target"
+exec /usr/bin/ln "$@"
+SH
+chmod +x "$VR/shim/ln"
+VOUT="$(PATH="$VR/shim:$PATH" _v_env "$VR" secrets restore -i "$VH/ids/b.txt" --apply --plan-id "$VR_PLAN")"; VRC=$?
+it "apply without force preserves a file that appears during the final write"
+[[ "$VRC" != 0 && $(cat "$VR/.config/app/app.env") == 'created during apply' ]] && ok || fail "rc=$VRC: $VOUT"
+rm -f -- "$VR/.config/app/app.env"
+
+VR_FORCE_PLAN="$(_v_env "$VR" secrets restore -i "$VH/ids/b.txt" --force | _v_plan_id)"
+printf 'kept with force\n' >"$VR/.config/app/app.env"
+VOUT="$(_v_env "$VR" secrets restore -i "$VH/ids/b.txt" --apply --force --plan-id "$VR_FORCE_PLAN")"; VRC=$?
+it "force cannot turn a reviewed creation into a replacement"
+[[ "$VRC" != 0 && "$VOUT" == *"restore plan changed"* \
+   && $(cat "$VR/.config/app/app.env") == 'kept with force' ]] && ok || fail "rc=$VRC: $VOUT"
+rm -f -- "$VR/.config/app/app.env"
+
+VOUT="$(PATH="$VR/shim:$PATH" _v_env "$VR" secrets restore -i "$VH/ids/b.txt" --apply --force --plan-id "$VR_FORCE_PLAN")"; VRC=$?
+it "a reviewed creation preserves a file created during publication even with force"
+[[ "$VRC" != 0 && $(cat "$VR/.config/app/app.env") == 'created during apply' ]] && ok || fail "rc=$VRC: $VOUT"
+rm -f -- "$VR/.config/app/app.env"
+
+VOUT="$(_v_env "$VR" secrets restore -i "$VH/ids/b.txt" --apply --plan-id "$VR_PLAN")"; VRC=$?
 it "restore --apply with identity B writes the secret back to its live path"
 [[ "$VRC" == 0 && "$(cat "$VR/.config/app/app.env" 2>/dev/null)" == "TOKEN=$VM-again" ]] && ok || fail "rc=$VRC: $VOUT"
 
@@ -275,9 +355,10 @@ assert_not_contains "$VOUT" "$VM"
 printf 'TOKEN=local-edit\n' >"$VR/.config/app/app.env"
 VOUT="$(_v_env "$VR" secrets restore -i "$VH/ids/b.txt" --apply)"; VRC=$?
 it "restore refuses to overwrite a live file that differs"
-[[ "$VRC" != 0 && "$(cat "$VR/.config/app/app.env")" == "TOKEN=local-edit" ]] && ok || fail "rc=$VRC: $VOUT"
+[[ "$VRC" != 0 && "$VOUT" == *"exists and differs"* \
+   && "$(cat "$VR/.config/app/app.env")" == "TOKEN=local-edit" ]] && ok || fail "rc=$VRC: $VOUT"
 
-VOUT="$(_v_env "$VR" secrets restore -i "$VH/ids/b.txt" --apply --force)"; VRC=$?
+VOUT="$(_v_reviewed_restore _v_env "$VR" secrets restore -i "$VH/ids/b.txt" --force)"; VRC=$?
 it "and overwrites it with --force"
 [[ "$VRC" == 0 && "$(cat "$VR/.config/app/app.env")" == "TOKEN=$VM-again" ]] && ok || fail "rc=$VRC: $VOUT"
 
@@ -342,7 +423,7 @@ printf 'forged\n' | age -r "$VFA" -o "$VF2/repo/secrets/age/f.age"
 printf '{"schemaVersion":1,"files":[{"name":"f","live":"~/f.txt","mode":"666"}]}' \
     | age -r "$VFA" -o "$VF2/repo/secrets/age/_index.age"
 HOME="$VF2/home" OMABACKUP_GROUPS="$VF2/g.json" OMABACKUP_STATE="$VF2/home/.state" OMABACKUP_REPO="$VF2/repo" \
-    XDG_RUNTIME_DIR=/nonexistent OMABACKUP_LOG_SKIP=1 "$OB" secrets restore -i "$VH/ids/a.txt" --apply >/dev/null 2>&1
+    XDG_RUNTIME_DIR=/nonexistent OMABACKUP_LOG_SKIP=1 _v_reviewed_restore "$OB" secrets restore -i "$VH/ids/a.txt" >/dev/null 2>&1
 it "a mode from the index never opens a restored secret to group or others"
 assert_eq "$(stat -c %a "$VF2/home/f.txt" 2>/dev/null)" "600"
 
@@ -424,6 +505,79 @@ VOUT="$(_v_env "$VC3" secrets accept)"; VRC=$?
 it "accept refuses a key with a space inside it"
 [[ "$VRC" != 0 && ! -e "$VC3/.state/secrets-recipients.accepted" ]] && ok || fail "rc=$VRC: $VOUT"
 
+# age 1.3 added opt-in hybrid keys. In 1.4 they became the default.
+# Keep the classic control on all versions, and run the hybrid cases when
+# age-keygen supports them.
+VQ_CLASSIC_ARGS=()
+VQ_SUPPORTS_PQ=0
+VQ_KEYGEN_HELP="$(age-keygen -help 2>&1)"
+case "$VQ_KEYGEN_HELP" in
+    *-pq=false*) VQ_SUPPORTS_PQ=1; VQ_CLASSIC_ARGS=(-pq=false) ;;
+    *'[-pq]'*) VQ_SUPPORTS_PQ=1 ;;
+esac
+VQX="$(mktemp -d)"; VQXM="vaultmark$RANDOM$RANDOM"; _v_home "$VQX" "$VQXM"
+age-keygen "${VQ_CLASSIC_ARGS[@]}" -o "$VQX/ids/x.txt" 2>/dev/null
+age-keygen -y "$VQX/ids/x.txt" >"$VQX/.config/omabackup/secrets/recipients.txt"
+VOUT="$(_v_env "$VQX" secrets accept)"; VRC=$?
+it "accept still takes a classic X25519 recipient"
+[[ "$VRC" == 0 ]] && ok || fail "rc=$VRC: $VOUT"
+_v_env "$VQX" sync --commit >/dev/null
+it "and the classic identity alone decrypts what the sync sealed"
+assert_eq "$(age -d -i "$VQX/ids/x.txt" "$VQX/repo/secrets/age/app.env.age" 2>/dev/null)" "TOKEN=$VQXM"
+
+if (( VQ_SUPPORTS_PQ )); then
+    VQ="$(mktemp -d)"; VQM="vaultmark$RANDOM$RANDOM"; _v_home "$VQ" "$VQM"
+    age-keygen -pq=true -o "$VQ/ids/pq.txt" 2>/dev/null
+    VQK="$(age-keygen -y "$VQ/ids/pq.txt")"
+    printf '# post-quantum\n%s\n' "$VQK" >"$VQ/.config/omabackup/secrets/recipients.txt"
+    VOUT="$(_v_env "$VQ" secrets accept)"; VRC=$?
+    it "accept takes a post-quantum recipient, the kind age-keygen writes by default since age 1.4"
+    [[ "$VRC" == 0 && "$VOUT" == *"$VQK"* ]] && ok || fail "rc=$VRC: ${VOUT:0:300}"
+    VOUT="$(_v_env "$VQ" sync --commit)"
+    it "and the sync seals the secret so the post-quantum identity alone decrypts it"
+    assert_eq "$(age -d -i "$VQ/ids/pq.txt" "$VQ/repo/secrets/age/app.env.age" 2>/dev/null)" "TOKEN=$VQM"
+
+    VQM2="$(mktemp -d)"; _v_home "$VQM2" "x"
+    { printf '%s\n' "$VQK"; age-keygen -y "$VQX/ids/x.txt"; } >"$VQM2/.config/omabackup/secrets/recipients.txt"
+    VOUT="$(_v_env "$VQM2" secrets accept)"; VRC=$?
+    it "accept refuses a file that mixes post-quantum and classic recipients, and says so"
+    [[ "$VRC" != 0 && "$VOUT" == *"mixes post-quantum"* && ! -e "$VQM2/.state/secrets-recipients.accepted" ]] && ok \
+        || fail "rc=$VRC: ${VOUT:0:300}"
+    VOUT="$(_v_env "$VQM2" sync --commit)"; VRC=$?
+    it "and a sync names the same reason instead of handing age a set it cannot use"
+    [[ "$VRC" != 0 && "$VOUT" == *"mixes post-quantum"* ]] && ok || fail "rc=$VRC: ${VOUT:0:300}"
+
+    printf '%s\n' "${VQK:0:1958}" >"$VQM2/.config/omabackup/secrets/recipients.txt"
+    VOUT="$(_v_env "$VQM2" secrets accept)"; VRC=$?
+    it "accept refuses a post-quantum key one character short"
+    [[ "$VRC" != 0 && ! -e "$VQM2/.state/secrets-recipients.accepted" ]] && ok || fail "rc=$VRC: ${VOUT:0:300}"
+
+    VMANY="$(mktemp -d)"; _v_home "$VMANY" "large recipient header"
+    VMANY_FROM="$VMANY/repo/secrets/age"; mkdir -p "$VMANY_FROM"
+    {
+        printf '%s\n' "$VQK"
+        for ((VKEY=1; VKEY<768; VKEY++)); do
+            age-keygen -pq 2>&1 >/dev/null | sed -n 's/^Public key: //p'
+        done
+    } >"$VMANY/recipients"
+    head -c 1048576 /dev/zero | age -R "$VMANY/recipients" -o "$VMANY_FROM/wide.age"
+    printf '%s\n' '{"schemaVersion":1,"files":[{"name":"wide","live":"~/wide.bin"}]}' \
+        | age -r "$VQK" -o "$VMANY_FROM/_index.age"
+    VOUT="$(_v_reviewed_restore _v_env "$VMANY" secrets restore -i "$VQ/ids/pq.txt")"; VRC=$?
+    it "restore accepts a valid large post-quantum recipient header"
+    [[ "$VRC" == 0 && $(stat -c %s "$VMANY_FROM/wide.age") -gt 2097152 \
+       && $(stat -c %s "$VMANY/wide.bin") == 1048576 ]] && ok || fail "rc=$VRC: $VOUT"
+
+    rm -f -- "$VMANY/wide.bin"
+    truncate -s 33554433 "$VMANY_FROM/wide.age"
+    VOUT="$(_v_env "$VMANY" secrets restore -i "$VQ/ids/pq.txt")"; VRC=$?
+    it "restore reports the encrypted size limit before issuing a plan ID"
+    [[ "$VRC" != 0 && "$VOUT" == *"exceeds 32 MiB encrypted"* && "$VOUT" != *"Plan ID:"* ]] \
+        && ok || fail "rc=$VRC: $VOUT"
+else
+    printf '  Skipping post-quantum recipient specs (requires age-keygen 1.3 or newer)\n'
+fi
+
 # A drill proves one identity at a time.
 cat "$VH/ids/a.txt" "$VH/ids/b.txt" >"$VH/ids/ab.txt"
 VOUT="$(_v_env "$VH" secrets drill -i "$VH/ids/ab.txt")"; VRC=$?
@@ -440,7 +594,7 @@ printf '{"schemaVersion":1,"files":[{"name":"x","live":"~/link/x","mode":"600"}]
 VOUT="$(HOME="$VS1/home" OMABACKUP_GROUPS="$VS1/g.json" OMABACKUP_STATE="$VS1/home/.state" OMABACKUP_REPO="$VS1/repo" \
     XDG_RUNTIME_DIR=/nonexistent OMABACKUP_LOG_SKIP=1 "$OB" secrets restore -i "$VH/ids/a.txt" --apply --force 2>&1)"; VRC=$?
 it "restore refuses a destination whose parent is a symlink out of ~/"
-[[ "$VRC" != 0 && ! -e "$VS1/outside/x" ]] && ok || fail "rc=$VRC: $VOUT"
+[[ "$VRC" != 0 && "$VOUT" == *"resolves outside"* && ! -e "$VS1/outside/x" ]] && ok || fail "rc=$VRC: $VOUT"
 
 VS2="$(mktemp -d)"; mkdir -p "$VS2/repo/secrets/age" "$VS2/home"; cp "$VH/g.json" "$VS2/g.json"
 printf 'victim\n' >"$VS2/victim"; chmod 644 "$VS2/victim"
@@ -449,7 +603,7 @@ printf 'forged\n' | age -r "$VFA" -o "$VS2/repo/secrets/age/t.age"
 printf '{"schemaVersion":1,"files":[{"name":"t","live":"~/t.txt","mode":"600"}]}' \
     | age -r "$VFA" -o "$VS2/repo/secrets/age/_index.age"
 HOME="$VS2/home" OMABACKUP_GROUPS="$VS2/g.json" OMABACKUP_STATE="$VS2/home/.state" OMABACKUP_REPO="$VS2/repo" \
-    XDG_RUNTIME_DIR=/nonexistent OMABACKUP_LOG_SKIP=1 "$OB" secrets restore -i "$VH/ids/a.txt" --apply >/dev/null 2>&1
+    XDG_RUNTIME_DIR=/nonexistent OMABACKUP_LOG_SKIP=1 _v_reviewed_restore "$OB" secrets restore -i "$VH/ids/a.txt" >/dev/null 2>&1
 it "restore never writes through a planted temporary symlink"
 [[ "$(cat "$VS2/victim")" == victim && "$(stat -c %a "$VS2/victim")" == 644 \
     && -f "$VS2/home/t.txt" && ! -L "$VS2/home/t.txt" ]] && ok || fail "victim=$(cat "$VS2/victim") t=$(ls -l "$VS2/home/t.txt" 2>&1)"
@@ -693,7 +847,7 @@ _v_restore_fixture() {  # _v_restore_fixture <dir> <home>
 }
 _v_restore() {  # _v_restore <dir> <home>
     HOME="$2" OMABACKUP_GROUPS="$1/g.json" OMABACKUP_STATE="$2/.state" OMABACKUP_REPO="$1/repo" \
-        XDG_RUNTIME_DIR=/nonexistent OMABACKUP_LOG_SKIP=1 "$OB" secrets restore -i "$VH/ids/a.txt" --apply 2>&1
+        XDG_RUNTIME_DIR=/nonexistent OMABACKUP_LOG_SKIP=1 _v_reviewed_restore "$OB" secrets restore -i "$VH/ids/a.txt" 2>&1
 }
 VA="$(mktemp -d)"; mkdir -p "$VA/open"; chmod 777 "$VA/open"; _v_restore_fixture "$VA" "$VA/open/home"
 VOUT="$(_v_restore "$VA" "$VA/open/home")"; VRC=$?
@@ -839,7 +993,36 @@ it "restore refuses an index larger than 1 MiB"
 _v_index "$VB" "$(jq -nc '{schemaVersion:1, files:[range(1001) | {name:"n\(.)", live:"~/.config/n\(.)"}]}')"
 VOUT="$(_v_plan "$VB" "$VB/home")"; VRC=$?
 it "restore refuses an index with more than 1000 entries"
-[[ "$VRC" != 0 && "$VOUT" == *"index"* ]] && ok || fail "rc=$VRC: $VOUT"
+[[ "$VRC" != 0 && "$VOUT" == *"not one this build understands"* ]] && ok || fail "rc=$VRC: $VOUT"
+for VDOC in '{"schemaVersion":1,"files":[]}' '{"schemaVersion":2,"files":[]}'; do
+    _v_index "$VB" "$VDOC"$'\n''{"schemaVersion":1,"files":[]}'
+    VOUT="$(_v_plan "$VB" "$VB/home")"; VRC=$?
+    it "restore refuses multiple JSON values in the index (first value $VDOC)"
+    [[ "$VRC" != 0 && "$VOUT" == *"not one this build understands"* && "$VOUT" != *"Plan ID:"* ]] \
+        && ok || fail "rc=$VRC: $VOUT"
+done
+
+mkdir -p "$VB/limited"
+cat >"$VB/limited/head" <<'SH'
+#!/bin/bash
+if [[ "${!#}" == "$OMABACKUP_REPO/secrets/age/_index.age" ]]; then
+    : >"$HOME/read-index-without-timeout"
+fi
+exec /usr/bin/head "$@"
+SH
+cat >"$VB/limited/timeout" <<'SH'
+#!/bin/bash
+if [[ "$*" == *' head -c '* && "${!#}" == "$OMABACKUP_REPO/secrets/age/_index.age" ]]; then
+    exit 124
+fi
+exec /usr/bin/timeout "$@"
+SH
+chmod +x "$VB/limited/head" "$VB/limited/timeout"
+_v_index "$VB" '{"schemaVersion":1,"files":[]}'
+VOUT="$(_v_plan "$VB" "$VB/home" PATH="$VB/limited:$PATH")"; VRC=$?
+it "restore puts the index source under its deadline before checking the header"
+[[ "$VRC" != 0 && "$VOUT" == *"could not read the encrypted restore index"* \
+   && ! -e "$VB/home/read-index-without-timeout" ]] && ok || fail "rc=$VRC: $VOUT"
 
 mkdir -p "$VB/slow"; printf '#!/bin/bash\nexec sleep 20\n' >"$VB/slow/age"; chmod +x "$VB/slow/age"
 _v_index "$VB" '{"schemaVersion":1,"files":[]}'
@@ -902,7 +1085,8 @@ for VD in repo other; do
 done
 _v_rplan() {  # _v_rplan <live> [--apply] [--from dir]: restore with OMABACKUP_REPO=~/repo
     local live="$1"; shift
-    jq -nc --arg l "$live" '{schemaVersion:1, files:[{name:"q", live:$l}]}' | age -r "$VFA" -o "$VR/home/repo/secrets/age/_index.age"
+    jq -nc --arg l "$live" '{schemaVersion:1, files:[{name:"q", live:$l}]}' \
+        | age -r "$VFA" >"$VR/home/repo/secrets/age/_index.age"
     cp "$VR/home/repo/secrets/age/_index.age" "$VR/home/other/secrets/age/_index.age"
     HOME="$VR/home" OMABACKUP_GROUPS="$VR/g.json" OMABACKUP_STATE="$VR/home/.state" OMABACKUP_REPO="$VR/home/repo" \
         XDG_RUNTIME_DIR=/nonexistent OMABACKUP_LOG_SKIP=1 "$OB" secrets restore -i "$VH/ids/a.txt" "$@" 2>&1
@@ -911,15 +1095,18 @@ VOUT="$(_v_rplan "~/repo/leaked.env")"; VRC=$?
 it "the restore plan refuses a destination inside the backup repo"
 [[ "$VRC" != 0 && "$VOUT" == *"backup"* && "$VOUT" != *"would be written"* ]] && ok || fail "rc=$VRC: $VOUT"
 VOUT="$(_v_rplan "~/repo/leaked.env" --apply)"; VRC=$?
-it "and --apply writes nothing there, not even a temporary"
-[[ "$VRC" != 0 && -z "$(find "$VR/home/repo" -name 'leaked.env' -o -name '.omabackup-restore.*')" ]] && ok || fail "rc=$VRC: $VOUT"
-VOUT="$(_v_rplan "~/link/leaked.env" --apply)"; VRC=$?
-it "and so is the backup repo reached through a symlink"
-[[ "$VRC" != 0 && ! -e "$VR/home/repo/leaked.env" ]] && ok || fail "rc=$VRC: $VOUT"
-VOUT="$(_v_rplan "~/other/leaked.env" --apply --from "$VR/home/other/secrets/age")"; VRC=$?
-it "and so is the git tree that --from points into"
-[[ "$VRC" != 0 && ! -e "$VR/home/other/leaked.env" ]] && ok || fail "rc=$VRC: $VOUT"
-VOUT="$(_v_rplan "~/.config/q.env" --apply)"; VRC=$?
+it "and --apply refuses the backup repo before writing even a temporary"
+[[ "$VRC" != 0 && "$VOUT" == *"inside the backup"* \
+    && -z "$(find "$VR/home/repo" -name 'leaked.env' -o -name '.omabackup-restore.*')" ]] && ok || fail "rc=$VRC: $VOUT"
+VOUT="$(_v_rplan "~/link/leaked.env")"; VRC=$?
+it "the plan refuses the backup repo reached through a symlink"
+[[ "$VRC" != 0 && "$VOUT" == *"inside the backup"* && "$VOUT" != *"Plan ID:"* ]] && ok || fail "rc=$VRC: $VOUT"
+VOUT="$(_v_rplan "~/other/leaked.env" --from "$VR/home/other/secrets/age")"; VRC=$?
+it "the plan refuses the git tree that --from points into"
+[[ "$VRC" != 0 && "$VOUT" == *"inside the backup"* && "$VOUT" != *"Plan ID:"* ]] && ok || fail "rc=$VRC: $VOUT"
+_v_rplan "~/.config/q.env" >/dev/null
+VOUT="$(HOME="$VR/home" OMABACKUP_GROUPS="$VR/g.json" OMABACKUP_STATE="$VR/home/.state" OMABACKUP_REPO="$VR/home/repo" \
+    XDG_RUNTIME_DIR=/nonexistent OMABACKUP_LOG_SKIP=1 _v_reviewed_restore "$OB" secrets restore -i "$VH/ids/a.txt")"; VRC=$?
 it "a private destination outside the backup still restores"
 [[ "$VRC" == 0 && "$(cat "$VR/home/.config/q.env" 2>/dev/null)" == "TOKEN=leak" ]] && ok || fail "rc=$VRC: $VOUT"
 

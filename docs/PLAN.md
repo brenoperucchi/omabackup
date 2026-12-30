@@ -5552,6 +5552,10 @@ the same URLs for each decision. `status` reports an origin it cannot read as
 unreadable. Git still resolves `origin` when the transport starts. Local
 paths, including mounted filesystems, keep the same policy as `dir`.
 
+Follow-up review: age 1.3 supports post-quantum keys through `age-keygen -pq`,
+and 1.4 generates them by default. The vault suite exercises classic keys on
+older versions and adds the hybrid cases when `age-keygen` supports them.
+
 ### Secret scan before the commit, not only before the push (2026-09-30)
 
 Prerequisite for the three new default groups (`audio`, systemd unit content,
@@ -6725,3 +6729,53 @@ post-quantum `age1pq1` recipients break on `main` too. Not run on a live
 Omarchy session.
 
 No version bump and no `CHANGELOG.md` entry: left to the release commit.
+
+### Marketplace #13671 follow-up candidate (2026-12-10)
+
+Secrets restore emits a plan ID for the encrypted index and contents, the
+resolved destinations, and overwrite settings. Apply checks the full plan
+before writing and uses the staged data checked in that run. Without force,
+the final publish cannot replace an existing directory entry. Install now
+preflights the configuration directories and unit ownership, refuses links
+at unit destinations, and publishes rendered units by same-directory rename.
+This candidate starts from the published 0.5.2 commit. Review, live validation,
+and Marketplace submission remain separate steps.
+
+### `secrets accept` takes post-quantum recipients (2026-12-06)
+
+Contributed by Corey Tyhurst. A fix to the secrets group of 0.5.0.
+
+**The gap.** Since age 1.4, `age-keygen` writes a post-quantum hybrid key
+(`age1pq1`, 1959 characters) unless given `-pq=false`. `_secrets_recipients`
+matched only the 58-character X25519 form, so `secrets accept` refused every
+key a current age makes, and no secret could be synced. Under age 1.4.0, 45
+`vault` specs fail on `main`.
+
+**The change.** Both shapes are matched exactly; the length is checked apart
+from the pattern, because a bound above 255 does not compile in a POSIX regex.
+age will not encrypt to both kinds at once, so a mixed recipients file returns
+5 and is refused at `accept` and at every sync with that reason, not with
+age's error at the first sync. README "Secrets" and DESIGN.md section 6 say so.
+
+**Specs.** 7 new: 4 fail on `main`, 3 are controls (two classic-key specs, and
+a short post-quantum key that `main` refuses for the wrong reason). `vault` on
+`main`'s `bin` and `lib` -- **82 passed, 49 failed**; on this branch **131
+passed, 0 failed**. Full suite in a network-less Arch container with age
+1.4.0 -- **1840 passed, 2 failed** (no QEMU, no fonts), against `main`'s
+**1786 passed, 49 failed** at `19e7280`. Only tested with age 1.4.0. Not run on
+a live Omarchy session.
+
+No version bump and no `CHANGELOG.md` entry: left to the release commit.
+
+Round 117 identified three follow-ups. The plan now distinguishes creation
+from replacement per entry, including when force is requested. The shared
+ciphertext limit leaves room for large age recipient headers while the
+plaintext limit remains 1 MiB. Unit installation also refuses empty templates
+before any unit is replaced. Both restore actions use a bounded private copy
+and require the approved ciphertext digest again immediately before writing.
+
+Round 118 covered additional input handling. Restore checks the index header
+on the bounded private copy and requires one top-level JSON value. The install
+renderer now processes a final directive without a terminating newline. A
+restore spec changes the source between the two reads in apply and checks
+that the final digest comparison preserves the destination.

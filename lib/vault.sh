@@ -25,6 +25,8 @@ SECRETS_STATE="$OMABACKUP_STATE/secrets.json"
 SECRETS_DRILLS="$OMABACKUP_STATE/secrets-drills.json"
 SECRETS_REPO_DIR="secrets/age"
 SECRETS_MAX_BYTES=1048576
+# Recipient headers, especially for hybrid keys, can exceed the plaintext.
+SECRETS_MAX_CIPHERTEXT=$((32 * 1024 * 1024))
 # Entries in one index. Collect refuses more, and so does restore, so a backup
 # is never written that this build cannot read back (review 92).
 SECRETS_MAX_ENTRIES=1000
@@ -47,9 +49,21 @@ _secrets_is_age() {
 _secrets_sha() { sha256sum -- "$1" 2>/dev/null | cut -d' ' -f1; }
 
 # The recipient lines, comments and blank lines dropped. Fails on any line
-# that is not an age X25519 public key: a typo would otherwise be skipped by
-# nobody and rejected by age only at encrypt time, or worse, accepted as a
-# recipient nobody holds.
+# that is not an age public key: a typo would otherwise be skipped by nobody
+# and rejected by age only at encrypt time, or worse, accepted as a recipient
+# nobody holds.
+#
+# Two kinds are understood, each by its exact shape: the classic X25519 key
+# (`age1` and 58 characters) and the post-quantum hybrid key age-keygen writes
+# by default since age 1.4 (`age1pq1` and 1952 characters, ML-KEM-768 plus
+# X25519). The X25519-only pattern refused every key a current age-keygen
+# makes, so `secrets accept` failed for anyone who followed the README; found
+# when the test image moved to age 1.4.0 and 45 vault specs failed on main.
+# The length is checked apart from the pattern because a bound above 255 does
+# not compile in a POSIX regex. age will not encrypt to both kinds at once
+# ("can't mix post-quantum and classic recipients"), so a file holding both
+# returns 5 here, with its own reason, instead of passing accept and failing
+# every sync with age's message.
 #
 # With "strict" each key also goes through age's own parser, which checks the
 # bech32 checksum the pattern cannot (review 87). accept is strict; the sync
@@ -57,19 +71,26 @@ _secrets_sha() { sha256sum -- "$1" 2>/dev/null | cut -d' ' -f1; }
 # would reject cannot break it later.
 _secrets_recipients() {  # _secrets_recipients [strict]
     [[ -f "$SECRETS_RECIPIENTS" && ! -L "$SECRETS_RECIPIENTS" ]] || return 2
-    local line out=""
+    local line out="" classic=0 pq=0
     while IFS= read -r line || [[ -n "$line" ]]; do
         line="${line%%#*}"
         line="${line#"${line%%[![:space:]]*}"}"
         line="${line%"${line##*[![:space:]]}"}"
         [[ -n "$line" ]] || continue
-        [[ "$line" =~ ^age1[02-9ac-hj-np-z]{58}$ ]] || return 3
+        if [[ "$line" =~ ^age1[02-9ac-hj-np-z]{58}$ ]]; then
+            classic=1
+        elif [[ ${#line} == 1959 && "$line" =~ ^age1pq1[02-9ac-hj-np-z]+$ ]]; then
+            pq=1
+        else
+            return 3
+        fi
         if [[ "${1:-}" == strict ]]; then
             age -r "$line" -o /dev/null </dev/null 2>/dev/null || return 3
         fi
         out+="$line"$'\n'
     done <"$SECRETS_RECIPIENTS"
     [[ -n "$out" ]] || return 3
+    (( classic && pq )) && return 5
     printf '%s' "$out"
 }
 
@@ -102,6 +123,7 @@ _secrets_recipients_why() {
         2) printf 'no recipients file at %s' "$(_tilde "$SECRETS_RECIPIENTS")" ;;
         3) printf '%s holds a line that is not an age public key, or no key at all' "$(_tilde "$SECRETS_RECIPIENTS")" ;;
         4) printf 'the recipients in %s were never accepted, or changed since -- review them and run: omabackup secrets accept' "$(_tilde "$SECRETS_RECIPIENTS")" ;;
+        5) printf '%s mixes post-quantum (age1pq1...) and classic recipients, and age encrypts to one kind at a time -- keep one kind' "$(_tilde "$SECRETS_RECIPIENTS")" ;;
         *) printf 'the recipients could not be checked' ;;
     esac
 }
@@ -348,7 +370,7 @@ _secrets_tmp_make() {
 # time. age output is not deterministic, so without this every sync would be a
 # commit. Appends this entry's record to the state being built.
 _secrets_seal() {  # _secrets_seal <name> <plain> <out> <rfp>
-    local name="$1" plain="$2" out="$3" rfp="$4" psha prev repofile=""
+    local name="$1" plain="$2" out="$3" rfp="$4" psha prev size repofile=""
     psha="$(_secrets_sha "$plain")"
     [[ -n "$psha" ]] || return 1
     [[ -n "${OMABACKUP_REPO:-}" ]] && repofile="$OMABACKUP_REPO/$SECRETS_REPO_DIR/$name.age"
@@ -367,6 +389,12 @@ _secrets_seal() {  # _secrets_seal <name> <plain> <out> <rfp>
     if ! _secrets_is_age "$made"; then
         rm -f -- "$made"
         printf 'omabackup: what age produced for %s is not age ciphertext\n' "$name" >&2
+        return 1
+    fi
+    size="$(stat -c %s -- "$made")" || return 1
+    if (( size > SECRETS_MAX_CIPHERTEXT )); then
+        rm -f -- "$made"
+        printf 'omabackup: the encrypted output for %s exceeds the 32 MiB restore limit\n' "$name" >&2
         return 1
     fi
     mv -T -- "$made" "$out" || return 1
@@ -557,13 +585,14 @@ _secrets_decrypt() {  # _secrets_decrypt <in> <out>
 }
 
 _secrets_parse_args() {
-    _SA_IDENTITY=""; _SA_FROM=""; _SA_APPLY=0; _SA_FORCE=0
+    _SA_IDENTITY=""; _SA_FROM=""; _SA_APPLY=0; _SA_FORCE=0; _SA_PLAN_ID=""
     while (($#)); do
         case "$1" in
             -i|--identity) (($# >= 2)) || die "$1 needs a path"; _SA_IDENTITY="$2"; shift 2 ;;
             --from)        (($# >= 2)) || die "--from needs a directory"; _SA_FROM="$2"; shift 2 ;;
             --apply)       _SA_APPLY=1; shift ;;
             --force)       _SA_FORCE=1; shift ;;
+            --plan-id)     (($# >= 2)) || die "$1 needs a restore plan ID"; _SA_PLAN_ID="$2"; shift 2 ;;
             *) die "unknown flag for secrets: $1" ;;
         esac
     done
@@ -575,21 +604,39 @@ _secrets_parse_args() {
     [[ -d "$_SA_FROM" ]] || die "no secrets at $(_tilde "$_SA_FROM")"
 }
 
-# Decrypts the index into $_SECRETS_TMPDIR/index.json, or dies.
+# Read a bounded copy so the bytes checked by the plan are the bytes age reads.
+# The ciphertext limit allows for large recipient headers and matches sync.
+_secrets_snapshot_cipher() {
+    local source="$1" dest="$2" size
+    [[ -f "$source" && ! -L "$source" ]] || return 1
+    ( umask 077; timeout -k 5 60 head -c "$((SECRETS_MAX_CIPHERTEXT + 1))" -- "$source" >"$dest" ) || return 1
+    size="$(stat -c %s -- "$dest")" || return 1
+    (( size <= SECRETS_MAX_CIPHERTEXT )) || return 4
+}
+
+# Decrypts the index into $_SECRETS_TMPDIR/index.json, or dies. Restore keeps
+# a copy of its ciphertext for the plan ID, while drill only needs plaintext.
 _secrets_open_index() {
-    _secrets_is_age "$_SA_FROM/_index.age" || die "no encrypted index at $(_tilde "$_SA_FROM/_index.age")"
+    local index="$_SA_FROM/_index.age" rc
     _secrets_tmp_make || die "could not create a private directory"
-    local rc
-    _secrets_decrypt "$_SA_FROM/_index.age" "$_SECRETS_TMPDIR/index.json"; rc=$?
+    if [[ "${1:-}" == restore ]]; then
+        _secrets_snapshot_cipher "$index" "$_SECRETS_TMPDIR/_index.age"; rc=$?
+        (( rc != 4 )) || die "the encrypted restore index exceeds 32 MiB"
+        (( rc == 0 )) || die "could not read the encrypted restore index"
+        index="$_SECRETS_TMPDIR/_index.age"
+    fi
+    _secrets_is_age "$index" || die "no encrypted index at $(_tilde "$_SA_FROM/_index.age")"
+    _secrets_decrypt "$index" "$_SECRETS_TMPDIR/index.json"; rc=$?
     (( rc == 3 )) && { _secrets_tmp_clean; die "the secrets index is larger than 1 MiB -- not one this tool wrote"; }
     (( rc == 0 )) \
         || { _secrets_tmp_clean; die "this identity cannot decrypt the secrets index -- it is not one of its recipients"; }
     # No control characters anywhere: the plan is printed for a person to
     # read, and an index can be forged (review 91).
-    jq -e --argjson max "$SECRETS_MAX_ENTRIES" '.schemaVersion == 1 and (.files | type == "array") and (.files | length <= $max)
+    jq -es --argjson max "$SECRETS_MAX_ENTRIES" 'length == 1 and (.[0] |
+           .schemaVersion == 1 and (.files | type == "array") and (.files | length <= $max)
            and all(.files[]; (.name | type == "string") and (.live | type == "string")
                    and ((.mode // "600") | type == "string")
-                   and ([.name, .live, (.mode // "600")] | all(test("[[:cntrl:]]") | not)))' \
+                   and ([.name, .live, (.mode // "600")] | all(test("[[:cntrl:]]") | not))))' \
         "$_SECRETS_TMPDIR/index.json" >/dev/null 2>&1 \
         || { _secrets_tmp_clean; die "the secrets index is not one this build understands"; }
 }
@@ -650,7 +697,7 @@ cmd_secrets() {
         accept)  reject_flags "secrets accept" "$@"; _secrets_accept ;;
         drill)   _secrets_drill "$@" ;;
         restore) _secrets_restore "$@" ;;
-        *) die "usage: omabackup secrets <accept|drill|restore> [-i <identity>] [--from <dir>] [--apply] [--force]" ;;
+        *) die "usage: omabackup secrets <accept|drill|restore> [-i <identity>] [--from <dir>] [--apply --plan-id <id>] [--force]" ;;
     esac
 }
 
@@ -667,6 +714,7 @@ _secrets_accept() {
 
 _secrets_drill() {
     _secrets_parse_args "$@"
+    [[ -z "$_SA_PLAN_ID" ]] || die "--plan-id is for secrets restore"
     require_tools age age-keygen jq sha256sum
     _secrets_load_identity "$_SA_IDENTITY"
     local pubs rcpts p rc
@@ -729,12 +777,42 @@ _secrets_in_backup() {  # _secrets_in_backup <path> <root>...
     return 1
 }
 
+_secrets_restore_write() {
+    local target="$1" mode="$2" plain="$3" action="$4" dir="${1%/*}" tmp
+    tmp="$(umask 077; command mktemp -- "$dir/.omabackup-restore.XXXXXX")" || return 1
+    _SECRETS_RESTORE_TMP="$tmp"
+    local rc=1
+    if cat -- "$plain" >"$tmp" && chmod "$mode" -- "$tmp"; then
+        if [[ "$action" == replace ]]; then
+            [[ ! -L "$target" && -f "$target" ]] \
+                && mv -fT -- "$tmp" "$target" && rc=0
+        else
+            # The directory entry is created atomically only if it is absent.
+            ln -T -- "$tmp" "$target" 2>/dev/null && rc=0
+        fi
+    fi
+    rm -f -- "$tmp" || return 1
+    _SECRETS_RESTORE_TMP=""
+    return "$rc"
+}
+
 _secrets_restore() {
     _secrets_parse_args "$@"
-    require_tools age jq
+    [[ -z "$_SA_PLAN_ID" || ( "$_SA_PLAN_ID" =~ ^[a-f0-9]{64}$ && $_SA_APPLY == 1 ) ]] \
+        || die "--plan-id requires --apply and a valid restore plan ID"
+    require_tools age jq sha256sum
     _secrets_load_identity "$_SA_IDENTITY"
-    _secrets_open_index
-    local name live mode e dir refused=0 t home_rp dir_rp hit
+    _secrets_open_index restore
+    local name live mode e dir target display_target action refused=0 t home_rp dir_rp hit cipher plain digest plan_id rows i
+    local -a pending_names=() pending_live=() pending_modes=() pending_targets=() pending_digests=() pending_actions=()
+    local -A seen_targets=()
+    home_rp="$(realpath -e -- "$HOME" 2>/dev/null)" || die "could not resolve the home directory"
+    digest="$(sha256sum <"$_SECRETS_TMPDIR/_index.age")" || die "could not fingerprint the encrypted restore index"
+    printf '%s\0' 'omabackup-secrets-restore-v1' "$home_rp" "$_SA_FORCE" "${digest%% *}" \
+        >"$_SECRETS_TMPDIR/plan" || die "could not record the restore plan"
+    rows="$(_secrets_index_rows)" || die "could not read restore entries"
+    cipher="$_SECRETS_TMPDIR/entry.age"
+    plain="$_SECRETS_TMPDIR/plain"
     # The backup itself is never a destination for plaintext: the configured
     # repo, the directory --from names and the git tree holding it, by real
     # path (third analysis, omabackup-27).
@@ -757,9 +835,15 @@ _secrets_restore() {
         [[ "$mode" =~ ^[0-7]{3}$ ]] || mode=600
         mode="$(( ${mode:0:1} | 6 ))00"
         e="$(_expand "$live")"
-        _secrets_decrypt "$_SA_FROM/$name.age" "$_SECRETS_TMPDIR/plain"; t=$?
+        _secrets_snapshot_cipher "$_SA_FROM/$name.age" "$cipher"; t=$?
+        if (( t == 0 )); then
+            _secrets_decrypt "$cipher" "$plain"; t=$?
+        fi
         if (( t == 3 )); then
             printf '  %s✗%s %s is larger than 1 MiB once decrypted -- not restored\n' "$RED" "$NC" "$name"
+            refused=1; continue
+        elif (( t == 4 )); then
+            printf '  %s✗%s %s exceeds 32 MiB encrypted -- not restored\n' "$RED" "$NC" "$name"
             refused=1; continue
         elif (( t != 0 )); then
             printf '  %s✗%s %s does not decrypt\n' "$RED" "$NC" "$name"
@@ -769,17 +853,21 @@ _secrets_restore() {
         # the plan as much as for --apply, so a parent that is a symlink out
         # of ~/ is refused in both (reviews 87 and 88).
         dir="$(dirname -- "$e")"
-        home_rp="$(realpath -e -- "$HOME" 2>/dev/null)"
         dir_rp="$(realpath -m -- "$dir" 2>/dev/null)"
+        target="$dir_rp/${e##*/}"
+        digest="$(sha256sum <"$cipher")" || die "could not fingerprint an encrypted restore entry"
         local probe_d="$dir_rp"
         while [[ ! -e "$probe_d" && "$probe_d" == "$home_rp"/* ]]; do probe_d="${probe_d%/*}"; done
-        if [[ -z "$home_rp" ]] || [[ "$dir_rp" != "$home_rp"/* && "$dir_rp" != "$home_rp" ]]; then
+        if [[ "$dir_rp" != "$home_rp"/* && "$dir_rp" != "$home_rp" ]]; then
             printf '  %s✗%s %s: %s resolves outside ~/ -- not touched\n' "$RED" "$NC" "$name" "$live"
             refused=1
-        elif _secrets_in_backup "$dir_rp/${e##*/}" "${backup_roots[@]}"; then
+        elif [[ "$target" == *[[:cntrl:]]* ]]; then
+            printf '  %s✗%s %s: %s resolves to an unsafe path -- not touched\n' "$RED" "$NC" "$name" "$live"
+            refused=1
+        elif _secrets_in_backup "$target" "${backup_roots[@]}"; then
             printf '  %s✗%s %s: %s lies inside the backup itself -- not touched\n' "$RED" "$NC" "$name" "$live"
             refused=1
-        elif ! hit="$(_secrets_path_collected "$dir_rp/${e##*/}")"; then
+        elif ! hit="$(_secrets_path_collected "$target")"; then
             printf '  %s✗%s %s: could not compare %s with the groups -- not touched\n' "$RED" "$NC" "$name" "$live"
             refused=1
         elif [[ -n "$hit" ]]; then
@@ -791,43 +879,71 @@ _secrets_restore() {
         elif [[ -L "$e" || ( -e "$e" && ! -f "$e" ) ]]; then
             printf '  %s✗%s %s: %s is not a regular file -- not touched\n' "$RED" "$NC" "$name" "$live"
             refused=1
-        elif [[ -f "$e" ]] && cmp -s -- "$e" "$_SECRETS_TMPDIR/plain"; then
+        elif [[ -n "${seen_targets[$target]:-}" ]]; then
+            printf '  %s✗%s %s appears more than once in the restore plan\n' "$RED" "$NC" "$live"
+            refused=1
+        elif [[ -f "$e" ]] && cmp -s -- "$e" "$plain"; then
+            seen_targets["$target"]=1
+            printf '%s\0' match "$target" "${digest%% *}" \
+                >>"$_SECRETS_TMPDIR/plan" || die "could not record the restore plan"
             printf '  %s=%s %s already matches %s\n' "$DIM" "$NC" "$name" "$live"
         elif [[ -f "$e" ]] && (( ! _SA_FORCE )); then
             printf '  %s✗%s %s: %s exists and differs -- not overwritten (--force replaces it)\n' "$RED" "$NC" "$name" "$live"
             refused=1
-        elif (( ! _SA_APPLY )); then
-            printf '  %s→%s %s would be written to %s (mode %s)\n' "$CYAN" "$NC" "$name" "$live" "$mode"
         else
-            # Checked again once the directory exists. The temporary is a new
-            # file mktemp creates, never a name that could be planted, and the
-            # EXIT trap removes it if the run is cut short. Every directory up
-            # to ~ is ours and writable only by us, so no other account can
-            # swap one between this check and the rename (review 89).
-            t=""
-            if ( umask 077; mkdir -p -- "$dir" ) \
-                && dir_rp="$(realpath -e -- "$dir" 2>/dev/null)" \
-                && [[ "$dir_rp" == "$home_rp"/* || "$dir_rp" == "$home_rp" ]] \
-                && _secrets_dir_private "$dir_rp" "$home_rp" \
-                && hit="$(_secrets_path_collected "$dir_rp/${e##*/}")" && [[ -z "$hit" ]] \
-                && ! _secrets_in_backup "$dir_rp/${e##*/}" "${backup_roots[@]}" \
-                && t="$(umask 077; command mktemp -- "$dir_rp/.omabackup-restore.XXXXXX")" \
-                && _SECRETS_RESTORE_TMP="$t" \
-                && cat -- "$_SECRETS_TMPDIR/plain" >"$t" \
-                && chmod "$mode" -- "$t" \
-                && mv -T -- "$t" "$dir_rp/${e##*/}"; then
-                _SECRETS_RESTORE_TMP=""
-                printf '  %s✓%s %s -> %s\n' "$GREEN" "$NC" "$name" "$live"
+            seen_targets["$target"]=1
+            action=create
+            if (( _SA_FORCE )) && [[ -f "$target" ]]; then action=replace; fi
+            printf '%s\0' "$action" "$target" "$mode" "${digest%% *}" \
+                >>"$_SECRETS_TMPDIR/plan" || die "could not record the restore plan"
+            if (( _SA_APPLY )); then
+                pending_names+=("$name"); pending_live+=("$live"); pending_modes+=("$mode")
+                pending_targets+=("$target"); pending_digests+=("$digest")
+                pending_actions+=("$action")
             else
-                [[ -n "$t" ]] && rm -f -- "$t"
-                _SECRETS_RESTORE_TMP=""
-                printf '  %s✗%s %s could not be written to %s (or it resolves outside ~/)\n' "$RED" "$NC" "$name" "$live"
-                refused=1
+                if [[ "$action" == replace ]]; then
+                    printf '  %s→%s %s would replace %s (mode %s)' "$CYAN" "$NC" "$name" "$live" "$mode"
+                else
+                    printf '  %s→%s %s would be written to %s (mode %s)' "$CYAN" "$NC" "$name" "$live" "$mode"
+                fi
+                display_target="$home_rp/${live#"~/"}"
+                if [[ "$target" != "$display_target" ]]; then
+                    printf ' (resolves to %s)' "$(_tilde "$target")"
+                fi
+                printf '\n'
             fi
         fi
-        rm -f -- "$_SECRETS_TMPDIR/plain"
-    done < <(_secrets_index_rows)
+        rm -f -- "$plain"
+    done <<<"$rows"
+    (( refused == 0 )) || die "restore incomplete: see the lines marked ✗"
+    plan_id="$(sha256sum <"$_SECRETS_TMPDIR/plan")" || die "could not fingerprint the restore plan"
+    plan_id="${plan_id%% *}"
+    if (( ! _SA_APPLY )); then
+        printf '\nPlan ID: %s\nRerun with the same options plus --apply --plan-id %s.\n' "$plan_id" "$plan_id"
+        _secrets_tmp_clean
+        return 0
+    fi
+    [[ -n "$_SA_PLAN_ID" ]] || die "preview the restore first, then use --apply --plan-id <id>"
+    [[ "$_SA_PLAN_ID" == "$plan_id" ]] || die "the restore plan changed; preview it again before applying"
+    # Keep one bounded encrypted copy and publish only the exact bytes approved
+    # for this entry. A backup updated during apply needs another preview.
+    for i in "${!pending_targets[@]}"; do
+        e="${pending_targets[i]}"; dir="${e%/*}"
+        if _secrets_snapshot_cipher "$_SA_FROM/${pending_names[i]}.age" "$cipher" \
+            && digest="$(sha256sum <"$cipher")" && [[ "$digest" == "${pending_digests[i]}" ]] \
+            && _secrets_decrypt "$cipher" "$plain" \
+            && ( umask 077; mkdir -p -- "$dir" ) \
+            && [[ "$(realpath -e -- "$dir" 2>/dev/null)" == "$dir" ]] \
+            && _secrets_dir_private "$dir" "$home_rp" \
+            && hit="$(_secrets_path_collected "$e")" && [[ -z "$hit" ]] \
+            && _secrets_restore_write "$e" "${pending_modes[i]}" "$plain" "${pending_actions[i]}"; then
+            printf '  %s✓%s %s -> %s\n' "$GREEN" "$NC" "${pending_names[i]}" "${pending_live[i]}"
+        else
+            printf '  %s✗%s %s could not be written to %s\n' "$RED" "$NC" "${pending_names[i]}" "${pending_live[i]}"
+            refused=1
+        fi
+        rm -f -- "$plain" || die "could not remove the restore's temporary file"
+    done
     _secrets_tmp_clean
-    (( _SA_APPLY )) || printf '\n  plan only; nothing was written. Rerun with --apply.\n'
     (( refused == 0 )) || die "restore incomplete: see the lines marked ✗"
 }
