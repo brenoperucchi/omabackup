@@ -19,16 +19,21 @@ And a second one, which decides whether restoring is safe at all:
 
 ## Install
 
+> **Restoring a reinstalled or new machine?** Adding the plugin is safe, but do
+> not run `install` yet: it would save this machine's default files over your
+> backup. Follow [docs/RESTORE.md](docs/RESTORE.md) instead.
+
 ```bash
 omarchy plugin add https://github.com/brenoperucchi/omabackup --enable
 ```
 
 That clones the plugin and turns the panel widget on. It does not touch your
-backup schedule yet — point it at a git repository and switch the timers on,
+backup schedule yet. If you have no backup yet, point it at a git repository and switch the timers on,
 either through the panel (**Settings…** → **Backup repository**, which offers
 to `git init` an empty folder for you) or directly:
 
 ```bash
+# Restoring a reinstalled or new machine? Do not run this. See docs/RESTORE.md.
 OMABACKUP_REPO=~/path/to/your/dotfiles ~/.config/omarchy/plugins/brenoperucchi.omabackup/bin/omabackup install
 ```
 
@@ -224,6 +229,15 @@ refuses again until you accept again. Accepting means you chose this remote,
 not that it is private, and `verify` and `status --json` say exactly that. An
 origin that is a local path (a mounted NAS, an external disk) is pushed to
 without a record, the same as a `dir` destination.
+
+## Restoring on a new machine
+
+After a reinstall or on a new computer, follow
+[docs/RESTORE.md](docs/RESTORE.md). It takes about fifteen minutes.
+
+**Do not run `omabackup install` before you restore.** It saves the new
+machine's defaults over your backup, and the push timer uploads them within
+the hour. The walkthrough tells you when to run it (step 7).
 
 ## Design
 

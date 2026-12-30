@@ -6789,3 +6789,47 @@ on the bounded private copy and requires one top-level JSON value. The install
 renderer now processes a final directive without a terminating newline. A
 restore spec changes the source between the two reads in apply and checks
 that the final digest comparison preserves the destination.
+
+### Restoring on a new machine (2026-12-28)
+
+Contributed by Corey Tyhurst. Documentation only.
+
+**The gap.** The README had no restore walkthrough. A reinstall is where
+people need one, and it has a trap: `install` enables the timers, the sync
+unit runs `sync --commit`, and on a fresh machine pointed at the backup
+repository the first sync commits the new defaults over the backup before
+anything is restored.
+
+**The change.** `docs/RESTORE.md` walks through a restore step by step: what
+to write down first, installing the plugin without the timers, getting the
+repository from a `dir` bundle or a `github` clone, preview, apply and undo,
+the version-coupled groups held back outside the restore range (DESIGN.md
+sections 12.2 and 12.3), plugins, the secrets group, the settings the backup
+does not keep (destinations, `files.json`, `recipients.txt`), and turning
+backups back on with a check that they work. The README keeps a short
+section that points to it, the warning against running `install` first is
+added to the Install section, and the install code block carries the same
+warning as a comment.
+
+**How it was tested.** Six rounds of a usability test in a container: ten
+simulated personas per round (LLM agents, not people), each restoring a
+fixture home from a USB-style `dir` destination or a `github` clone, scoring
+ease and clarity out of 10. Some personas used secrets, one restored onto a
+stubbed Omarchy 5, one restored only some groups. The text was revised after
+each round and every command in it was run in the container before the next
+round. Testers who reached 8 or more on both scores, by round: 0, 0, 2, 2, 4,
+1 of 10; 7 of 10 rated ease 8 or more from round 4 on. The final text was cut
+from that version by about a quarter of its words, with every command kept
+byte for byte, and checked again by two personas, one with secrets and one on a stubbed
+Omarchy 5: both restored everything and scored 8 on ease, 7 on clarity. Not run
+on a live Omarchy session.
+
+**Product findings from the test** (not changed here; listed in the PR):
+the preview's suggested command drops `--groups` and `--into`; backups made
+on Omarchy 5 still declare `supportedTargets` 3 and 4; `sync` reports success
+when `files.json` is missing while `secrets/age` goes stale; the preview does
+not mark new files apart from replaced ones; `recipients.txt` is not backed
+up, so a recovery key can be dropped silently; `config destination add`
+accepts a folder that does not exist.
+
+No version bump and no `CHANGELOG.md` entry: left to the release commit.
