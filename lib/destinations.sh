@@ -331,12 +331,21 @@ _dest_brackets_ok() {  # _dest_brackets_ok <text> <url|scp>
 # record) and Breno asked that it apply exactly these rules. One split means
 # the gate and the record cannot disagree about which host a URL names.
 
+# The host as GitHub detection compares it: any case, with or without the root
+# dot. Only for that question; a trust record keeps the host as written.
+_dest_host_key() {
+    local LC_ALL=C
+    _DU_HOST_KEY="${1,,}"
+    _DU_HOST_KEY="${_DU_HOST_KEY%.}"
+}
+
 # _dest_url_split <url>
 # Sets _DU_HELPER (lowercased transport-helper name, or empty), _DU_SCHEME
 # (lowercased, empty for scp-like), _DU_SCP (1 for `[user@]host:path`),
 # _DU_USER (the user name of any userinfo, never its password), _DU_HOST
-# (lowercased, root dot stripped), _DU_PORT and _DU_PATH (raw, no leading slash
-# for a URL).
+# (as written: SSH matches `Host` blocks on the exact spelling, so case and a
+# trailing dot can name another machine), _DU_PORT and _DU_PATH (raw, no leading
+# slash for a URL).
 #   0  split into a host and a path
 #   1  a local path (_DU_PATH holds it) or a URL with no host
 #   2  cannot be read: every case listed for dest_github_slug above
@@ -417,8 +426,6 @@ _dest_url_split() {
     # included) before it connects, and this function would compare the raw
     # text. Refused rather than normalized a second way (review omabackup-114).
     [[ "$_DU_HOST" =~ [^\ -~] ]] && return 2
-    _DU_HOST="${_DU_HOST,,}"
-    _DU_HOST="${_DU_HOST%.}"
     [[ -n "$_DU_HOST" ]] || return 1
     return 0
 }
@@ -452,7 +459,7 @@ dest_remote_normal() {
     _dest_url_split "$1"; rc=$?
     case $rc in
         0)  [[ "$_DU_SCHEME" == file ]] && return 2
-            [[ "$_DU_HOST" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ || "$_DU_HOST" =~ ^\[[0-9a-f:.]+\]$ ]] || return 2
+            [[ "$_DU_HOST" =~ ^[A-Za-z0-9_]([A-Za-z0-9._-]*[A-Za-z0-9_])?\.?$ || "$_DU_HOST" =~ ^\[[0-9A-Fa-f:.]+\]$ ]] || return 2
             [[ -z "$_DU_PORT" || "$_DU_PORT" =~ ^[0-9]{1,5}$ ]] || return 2
             case "$_DU_SCHEME" in
                 ""|ssh|git+ssh|ssh+git)
@@ -510,7 +517,8 @@ dest_remote_class() {
     local rc
     _dest_url_split "$1"; rc=$?
     case $rc in
-        0)  case "$_DU_HOST" in
+        0)  _dest_host_key "$_DU_HOST"
+            case "$_DU_HOST_KEY" in
                 github.com|ssh.github.com) printf 'github' ;;
                 *) printf 'host' ;;
             esac ;;
@@ -703,7 +711,8 @@ dest_github_slug() {
     local path rc
     _dest_url_split "$1"; rc=$?
     (( rc == 0 )) || return "$rc"
-    case "$_DU_HOST" in
+    _dest_host_key "$_DU_HOST"
+    case "$_DU_HOST_KEY" in
         github.com|ssh.github.com) ;;
         *) return 1 ;;
     esac

@@ -596,10 +596,28 @@ _norm() { bash -c 'source lib/destinations.sh; dest_remote_normal "$1"' _ "$1"; 
 _norm_class() { bash -c 'source lib/destinations.sh; dest_remote_class "$(dest_remote_normal "$1")"' _ "$1"; }
 _class() { bash -c 'source lib/destinations.sh; dest_remote_class "$1"' _ "$1"; }
 
-for RN_URL in 'ssh://u@NAS.lan/x/r.git' 'u@nas.lan:/x/r.git' 'ssh://u:pw@nas.lan./x/r.git/'; do
+for RN_URL in 'ssh://u@nas.lan/x/r.git' 'u@nas.lan:/x/r.git' 'ssh://u:pw@nas.lan/x/r.git/'; do
     it "every spelling of one NAS remote normalizes to one string: $RN_URL"
     assert_eq "$(_norm "$RN_URL")" "ssh://u@nas.lan/x/r.git"
 done
+
+# SSH picks its `Host` block from the name exactly as written, so `nas`, `NAS`
+# and `nas.` can reach three machines. Folding them would carry one accept over
+# to another destination (review omabackup-124).
+it "a host keeps its case and trailing dot, so one accept never covers another SSH name"
+assert_eq "$(_norm 'NAS:r')" "ssh://NAS/~/r"
+assert_eq "$(_norm 'nas.:r')" "ssh://nas./~/r"
+assert_eq "$(_norm 'ssh://NAS.lan./r')" "ssh://NAS.lan./r"
+
+it "and GitHub is still recognized in any case and with a trailing dot"
+assert_eq "$(_class 'git@GitHub.com.:o/r.git')" "github"
+assert_eq "$(_norm_class 'git@GitHub.com.:o/r.git')" "github"
+
+it "an SSH alias with an underscore can be normalized, so it can be accepted"
+assert_eq "$(_norm 'git@my_nas:r')" "ssh://git@my_nas/~/r"
+assert_eq "$(_norm_class 'git@my_nas:r')" "host"
+RN_OUT="$(_norm 'ssh://-oProxy/r')"; RN_RC=$?
+[[ $RN_RC -eq 2 && -z "$RN_OUT" ]] && ok || fail "a leading dash was accepted: rc=$RN_RC out=$RN_OUT"
 
 # Over SSH the user name decides whose home `~/r` is in, and it is never a
 # credential, so it stays (review). Over HTTPS a user name can be a token, so
@@ -628,7 +646,7 @@ assert_eq "$(_norm 'ssh://git@nas.lan:2222/x/r.git')" "ssh://git@nas.lan:2222/x/
 # up to its first colon, or `git@[::1]:o/r` named the host `[` and could never
 # be accepted.
 it "an IPv6 literal host and its port survive normalization"
-assert_eq "$(_norm 'ssh://git@[2001:DB8::1]:2222/o/r')" "ssh://git@[2001:db8::1]:2222/o/r"
+assert_eq "$(_norm 'ssh://git@[2001:DB8::1]:2222/o/r')" "ssh://git@[2001:DB8::1]:2222/o/r"
 it "an scp-like IPv6 remote is home-relative like any other scp-like remote"
 assert_eq "$(_norm 'git@[::1]:o/r')" "ssh://git@[::1]/~/o/r"
 it "an IPv6 literal host is printed whole, brackets and all"
@@ -824,6 +842,23 @@ TR6_OUT="$(_gate_push "$TR6" github)"
 
 it "accepting one repository on a host does not trust another on the same host"
 [[ ! -e "$TR6/git.pushes" && "$TR6_OUT" == *"not trusted"* ]] && ok || fail "pushed=$(_pushed "$TR6") out: $TR6_OUT"
+
+for TR_SPELL in 'nas.:a.git' 'NAS:a.git'; do
+    TR_SP="$(mktemp -d)"; _gate_fixture "$TR_SP" 'nas:a.git' 404
+    _gate_accept "$TR_SP" >/dev/null
+    git -C "$TR_SP/repo" remote set-url origin "$TR_SPELL"
+    TR_SP_OUT="$(_gate_push "$TR_SP" github)"
+    it "an accepted SSH name does not cover another spelling of it: $TR_SPELL"
+    [[ ! -e "$TR_SP/git.pushes" && "$TR_SP_OUT" == *"not trusted"* ]] && ok \
+        || fail "pushed=$(_pushed "$TR_SP") out: $TR_SP_OUT"
+done
+
+TR_US="$(mktemp -d)"; _gate_fixture "$TR_US" 'git@my_nas:dotfiles.git' 404
+_gate_accept "$TR_US" >/dev/null; TR_US_ACC_RC=$?
+TR_US_OUT="$(_gate_push "$TR_US" github)"
+it "an origin on an SSH alias with an underscore is pushed to once accepted"
+[[ $TR_US_ACC_RC -eq 0 && -e "$TR_US/git.pushes" ]] && ok \
+    || fail "accept rc=$TR_US_ACC_RC pushed=$(_pushed "$TR_US") out: $TR_US_OUT"
 
 TR7="$(mktemp -d)"; _gate_fixture "$TR7" 'ssh://nas.lan/backup.git' 404
 git -C "$TR7/repo" remote set-url --add --push origin 'ssh://nas.lan/backup.git'

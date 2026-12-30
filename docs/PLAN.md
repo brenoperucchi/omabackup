@@ -5552,6 +5552,16 @@ the same URLs for each decision. `status` reports an origin it cannot read as
 unreadable. Git still resolves `origin` when the transport starts. Local
 paths, including mounted filesystems, keep the same policy as `dir`.
 
+Review rounds `omabackup-124` and `125` (2026-12-30): the host was lowercased
+and its root dot dropped before the trust comparison, so an accept for `nas`
+also covered `NAS` and `nas.`, which SSH can send elsewhere. The record now
+keeps the host as written and only GitHub detection ignores both. An alias with
+`_` can be accepted. Full suite **1952 passed, 0 failed**. Open for the next
+change: backoff after accept, the unreadable-record message, a token in a query
+string, `LC_ALL` in `dest_github_slug`, and a release note that a non-GitHub
+origin needs `remote accept`. Also open, same as on `main`: an SSH alias for
+`github.com.` is judged by the public GitHub repository of the same name.
+
 Follow-up review: age 1.3 supports post-quantum keys through `age-keygen -pq`,
 and 1.4 generates them by default. The vault suite exercises classic keys on
 older versions and adds the hybrid cases when `age-keygen` supports them.
