@@ -293,6 +293,10 @@ cp "$BUNDLE" ~/old-machine.tar.zst
 cp "$BUNDLE" "$USB/keep-old-machine.tar.zst"    # only with a USB disk or folder
 ```
 
+If your repository's origin is on a server other than GitHub (a NAS, your own
+forge), run `omabackup remote accept` first. Without it, `push` refuses that
+origin.
+
 ```bash
 omabackup install
 omabackup sync --commit
