@@ -7,6 +7,12 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 loosely while it is pre-1.0: patch releases may still change behaviour when the
 change closes a security hole, and such changes are always called out here.
 
+## [Unreleased]
+
+**Push now refuses an origin that is not on GitHub until you accept it.** If your origin is on a NAS over SSH or a self-hosted forge, run `omabackup remote accept`, then `omabackup push github`. GitHub and local path origins are not affected.
+
+`docs/RESTORE.md` is a new walkthrough for restoring on a new or reinstalled machine.
+
 ## [0.5.3]
 
 OmaBackup 0.5.3 ties secrets restore to the preview you approved, protects user configuration during timer installation, and accepts the post-quantum recipients that age 1.4 generates by default.
