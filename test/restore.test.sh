@@ -732,6 +732,39 @@ assert_contains "$GROUT" "terminal"
 it "and does not also pull in a differently-named group"
 [[ "$GROUT" != *"compositor"* ]] && ok || fail "an unrelated group leaked through the filter"
 
+# ── the command a preview suggests is the command that was previewed ────────
+# Found in a usability run: a preview narrowed with --groups (or sent to
+# --into) ended with a suggested command that dropped both, so pasting it as
+# printed restored every group into the real home. The suggestion is read back
+# here the way a shell would read it when pasted.
+_hint_argv() {  # _hint_argv <plan-output> <home> -> one argument per line
+    local line
+    line="$(printf '%s\n' "$1" | sed 's/\x1b\[[0-9;]*m//g' | grep 'nothing was written')"
+    line="${line##*nothing was written. }"
+    line="${line%% to do it*}"
+    HOME="$2" bash -c "printf '%s\n' $line"
+}
+HNH="$(mktemp -d)"; HNART="$(_res_build "$HNH" '["3.*","4.*"]')"
+HNTGT="$(mktemp -d)"; HNINTO="$(mktemp -d)"
+
+HNOUT="$(_res_run "$HNTGT" "$HNH/rstate" --groups terminal "$HNART")"
+it "the command a --groups preview suggests keeps --groups, so it restores only what was previewed"
+assert_contains "$(_hint_argv "$HNOUT" "$HNTGT" | paste -sd' ')" "--groups terminal"
+
+HNOUT2="$(_res_run "$HNTGT" "$HNH/rstate" "$HNART" --into "$HNINTO")"
+it "the command an --into preview suggests keeps --into, so it does not write into the home"
+assert_contains "$(_hint_argv "$HNOUT2" "$HNTGT" | paste -sd' ')" "--into $HNINTO"
+
+HNSP="$(mktemp -d)/my backups"; mkdir -p "$HNSP"; cp "$HNART" "$HNSP/b.tar.zst"
+HNOUT3="$(_res_run "$HNTGT" "$HNH/rstate" "$HNSP/b.tar.zst")"
+it "a bundle path with a space is quoted, so the pasted command names the same file"
+assert_eq "$(_hint_argv "$HNOUT3" "$HNTGT" | sed -n 3p)" "$HNSP/b.tar.zst"
+
+# Control: a plain preview still suggests exactly `omabackup restore <file> --apply`.
+HNOUT4="$(_res_run "$HNTGT" "$HNH/rstate" "$HNART")"
+it "a plain preview still suggests just the file and --apply"
+assert_eq "$(_hint_argv "$HNOUT4" "$HNTGT" | paste -sd' ')" "omabackup restore $HNART --apply"
+
 # ── --json is a real branch, not silently ignored ────────────────────────────
 JSH="$(mktemp -d)"; JSART="$(_res_build "$JSH" '["4.*"]')"
 JSTGT="$(mktemp -d)"

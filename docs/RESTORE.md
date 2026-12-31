@@ -154,8 +154,8 @@ omabackup restore "$BUNDLE" --apply
 ```
 
 Used `--groups` in step 3? Use it here too:
-`omabackup restore "$BUNDLE" --groups terminal,editor --apply`. Do not use
-the command the preview prints at its end: it leaves `--groups` out.
+`omabackup restore "$BUNDLE" --groups terminal,editor --apply`. The command
+the preview prints at its end already carries the same options.
 
 Success looks like `✓ restored <N> files` and `what was replaced is at
 ~/.local/state/omabackup/restore/<time>/replaced`.

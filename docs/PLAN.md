@@ -6833,3 +6833,24 @@ up, so a recovery key can be dropped silently; `config destination add`
 accepts a folder that does not exist.
 
 No version bump and no `CHANGELOG.md` entry: left to the release commit.
+
+### Restore preview: the suggested command keeps its options (2026-12-28)
+
+Contributed by Corey Tyhurst.
+
+**The bug.** The line a restore preview ends with ("nothing was written.
+omabackup restore <file> --apply to do it") dropped `--groups` and `--into`
+and did not quote the path. Pasting it after a `--groups` preview restored
+every group; after `--into`, it wrote into the real home. Found by the
+usability test of the restore walkthrough (PR 24).
+
+**The fix.** `_restore_apply_hint` rebuilds the command from the same
+options, quoting each argument with `printf %q` and shortening to `~/` only
+when that does not change what a paste means.
+
+**Evidence.** Four specs in `test/restore.test.sh` parse the suggested line
+back through a shell: three fail on `main` (258 passed, 3 failed), all pass
+with the fix (261 passed, 0 failed). Full suite 1954 passed, 2 failed, the
+same two names as `main` at 7cdb7b3 (1950 passed, 2 failed: no display fonts,
+no QEMU). The `docs/RESTORE.md` warning about the old line is replaced. Not run on a
+live Omarchy session.
